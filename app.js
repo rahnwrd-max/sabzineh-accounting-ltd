@@ -298,9 +298,24 @@
   }
   function modal(title, content, wide = false) {
     $("#overlay").innerHTML = `<div class="modal-backdrop" data-close-backdrop><div class="modal ${wide ? "wide" : ""}" role="dialog" aria-modal="true"><div class="modal-head"><h2>${title}</h2><button class="close-btn" type="button" data-action="close">×</button></div>${content}</div></div>`;
+    bindModalForms();
     const first = $("#overlay input:not([type=hidden]),#overlay select"); if (first) first.focus();
   }
   function closeModal() { $("#overlay").innerHTML = ""; }
+  function bindModalForms() {
+    $("#overlay").querySelectorAll("form").forEach(form => {
+      if (form.__sabzinehBound) return;
+      form.__sabzinehBound = true;
+      form.addEventListener("submit", event => {
+        event.preventDefault();
+        window.__SUBMIT_LISTENER_FIRED__ = form.id;
+        submitForm(form).catch(error => {
+          window.__LAST_FORM_ERROR__ = error.message || "فرم معتبر نیست.";
+          toast(error.message || "فرم معتبر نیست.", true);
+        });
+      });
+    });
+  }
   const field = (name, label, value = "", type = "text", required = true, attrs = "") =>
     `<div class="field"><label>${label}${required ? " *" : ""}</label><input name="${name}" type="${type}" value="${esc(value)}" ${required ? "required" : ""} ${attrs}></div>`;
   const select = (name, label, options, value) =>
@@ -1061,29 +1076,6 @@
   }
   function setup() {
     window.__SETUP_DONE__ = true;
-    const bindForms = root => {
-      root.querySelectorAll("form").forEach(form => {
-        if(form.__sabzinehBound)return;
-        form.__sabzinehBound=true;
-        form.addEventListener("submit", event=>{
-          event.preventDefault();
-          window.__SUBMIT_LISTENER_FIRED__=form.id;
-          submitForm(form).catch(error=>{
-            window.__LAST_FORM_ERROR__=error.message||"فرم معتبر نیست.";
-            toast(error.message||"فرم معتبر نیست.",true);
-          });
-        });
-      });
-    };
-    bindForms(document);
-    const formObserver=new MutationObserver(records=>{
-      records.forEach(record=>{
-        record.addedNodes.forEach(node=>{
-          if(node.nodeType===1)bindForms(node);
-        });
-      });
-    });
-    formObserver.observe(document.body,{childList:true,subtree:true});
     document.addEventListener("click",event=>{
       const viewButton=event.target.closest("[data-view]");
       if(viewButton&&!locked){page=viewButton.dataset.view;search="";render();return;}
