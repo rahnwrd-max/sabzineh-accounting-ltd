@@ -9,7 +9,7 @@
     ["parties", "♧", "مشتریان و تأمین‌کنندگان"], ["invoices", "▧", "فاکتور خرید و فروش"],
     ["employees", "♙", "کارمندان"], ["payroll", "◉", "معاشات"],
     ["cashbook", "⇄", "صندوق و بانک"], ["ledger", "▥", "دفتر روزنامه"],
-    ["reports", "◫", "گزارش‌ها"], ["settings", "⚙", "تنظیمات و پشتیبان"]
+    ["reports", "◫", "گزارش‌ها"], ["advanced", "⌘", "کنترل‌های پیشرفته"], ["settings", "⚙", "تنظیمات و پشتیبان"]
   ];
   const $ = (selector, root = document) => root.querySelector(selector);
   const esc = value => String(value == null ? "" : value).replace(/[&<>"']/g, c => ({
@@ -20,6 +20,7 @@
   const today = localISO();
   let db, state, page = "dashboard", search = "", locked = false;
   const filter = { from: "", to: "", invoiceType: "all", invoiceParty: "all", reportType: "all", reportParty: "all", partyKind: "all", employee: "all", amountMin: "", amountMax: "" };
+  let advancedMonth = today.slice(0, 7);
 
   function localISO(date = new Date()) {
     return new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
@@ -95,11 +96,14 @@
   const accName = id => account(id) ? account(id).name : "حساب نامشخص";
   const invoicePaid = id => state.payments.filter(x => x.invoiceId === id).reduce((s, x) => s + x.amount, 0);
   const invoiceDue = i => i.total - invoicePaid(i.id);
+  const invoicePaidAsOf = (id, date) => state.payments.filter(x => x.invoiceId === id && x.date <= date).reduce((s, x) => s + x.amount, 0);
+  const invoiceDueAsOf = (i, date) => Math.max(0, i.total - invoicePaidAsOf(i.id, date));
   const payrollNet = p => p.base + p.overtime + p.bonus - p.deductions;
   const employeeEarned = id => state.payrolls.filter(x => x.employeeId === id).reduce((s, x) => s + payrollNet(x), 0);
   const employeePaid = id => state.salaryPayments.filter(x => x.employeeId === id).reduce((s, x) => s + x.amount, 0);
   const employeeDue = id => employeeEarned(id) - employeePaid(id);
   const ledgerBalance = name => state.ledger.flatMap(d => d.lines).filter(x => x.account === name).reduce((s, x) => s + x.debit - x.credit, 0);
+  const monthAccountBalance = (month, name) => state.ledger.filter(d => d.date.slice(0, 7) === month).flatMap(d => d.lines).filter(x => x.account === name).reduce((s, x) => s + x.debit - x.credit, 0);
   const totalReceivables = () => Math.max(0, ledgerBalance("حساب‌های دریافتنی"));
   const totalPayables = () => Math.max(0, -ledgerBalance("حساب‌های پرداختنی"));
   const cashTotal = () => state.accounts.filter(a => a.type === "cash").reduce((s, a) => s + ledgerBalance(a.name), 0);
@@ -131,6 +135,7 @@
       { id: "emp-3", code: "EMP-003", name: "فرید کریمی", phone: "۰۷۸۸ ۵۵۵ ۶۶۶", position: "کارمند انبار", hireDate: "2025-08-01", payType: "daily", rate: 650, status: "active" }
     ],
     invoices: [], payments: [], payrolls: [], salaryPayments: [], events: [], transfers: [],
+    budgets: [], reconciliations: [], periodLocks: [],
     ledger: [], audit: []
   });
   function openDb() {
@@ -173,7 +178,13 @@
   function post(doc) {
     if (state.ledger.some(x => x.id === doc.id)) throw Error("سند تکراری است؛ دوباره ثبت نشد.");
     if (!doc.id || !doc.date || !balanced(doc.lines)) throw Error("سند نامعتبر یا نامتوازن است؛ ذخیره نشد.");
+    assertPeriodOpen(doc.date);
     state.ledger.push({ id: doc.id, date: doc.date, reference: doc.reference || doc.id, description: doc.description || "", lines: doc.lines });
+  }
+  function assertPeriodOpen(date) {
+    const month = String(date || "").slice(0, 7);
+    if (state.periodLocks?.some(x => x.month === month && x.status === "locked"))
+      throw Error(`دورهٔ مالی ${month} بسته است؛ برای ثبت یا ویرایش ابتدا دوره را بازگشایی کنید.`);
   }
   function verifyLedger() {
     const ids = new Set();
@@ -197,7 +208,6 @@
       return true;
     } catch (error) {
       state = before;
-      window.__LAST_COMMIT_ERROR__ = error.message || "عملیات ذخیره نشد.";
       toast(error.message || "عملیات ذخیره نشد.", true);
       return false;
     }
@@ -298,19 +308,17 @@
   }
   function modal(title, content, wide = false) {
     $("#overlay").innerHTML = `<div class="modal-backdrop" data-close-backdrop><div class="modal ${wide ? "wide" : ""}" role="dialog" aria-modal="true"><div class="modal-head"><h2>${title}</h2><button class="close-btn" type="button" data-action="close">×</button></div>${content}</div></div>`;
-    bindModalForms();
+    bindForms($("#overlay"));
     const first = $("#overlay input:not([type=hidden]),#overlay select"); if (first) first.focus();
   }
   function closeModal() { $("#overlay").innerHTML = ""; }
-  function bindModalForms() {
-    $("#overlay").querySelectorAll("form").forEach(form => {
+  function bindForms(root) {
+    root.querySelectorAll("form").forEach(form => {
       if (form.__sabzinehBound) return;
       form.__sabzinehBound = true;
       form.addEventListener("submit", event => {
         event.preventDefault();
-        window.__SUBMIT_LISTENER_FIRED__ = form.id;
         submitForm(form).catch(error => {
-          window.__LAST_FORM_ERROR__ = error.message || "فرم معتبر نیست.";
           toast(error.message || "فرم معتبر نیست.", true);
         });
       });
@@ -409,7 +417,7 @@
     const body=`<input type="hidden" name="id" value="${old?.id||""}"><input type="hidden" name="type" value="${old?.type||type}">
       <div class="form-grid">${dateInput("date",old?.date||today)}${field("title","عنوان",old?.title||"")}
       ${select("category","دسته",cats.map(x=>({value:x,label:x})),old?.category||cats[0])}
-      ${field("amount","مبلغ AFN",old?.amount||"","number",true,'min=".01" step=".01')}
+      ${field("amount","مبلغ AFN",old?.amount||"","number",true,'min=".01" step=".01"')}
       ${field("party","پرداخت‌کننده / دریافت‌کننده",old?.party||"","text",false)}
       </div><div class="field"><label>حساب</label><select name="accountId">${accountsOptions(old?.accountId||state.accounts[0]?.id)}</select></div>
       ${field("receipt","شماره رسید / مرجع",old?.receipt||"","text",false)}
@@ -422,11 +430,11 @@
     const e=active[0];
     const body=`<div class="form-grid">${select("employeeId","کارمند",active.map(x=>({value:x.id,label:`${x.code} · ${x.name}`})),e.id)}
       ${dateInput("startDate",filter.from||today.slice(0,8)+"01","شروع دوره")}${dateInput("endDate",today,"پایان دوره")}
-      ${field("units","روز کارکرد / هفته","22","number",true,'min=".01" step=".01')}
-      ${field("rate","نرخ قرارداد (AFN)",e.rate,"number",true,'min=".01" step=".01')}
-      ${field("overtime","اضافه‌کاری","0","number",true,'min="0" step=".01')}
-      ${field("bonus","پاداش","0","number",true,'min="0" step=".01')}
-      ${field("deductions","کسورات","0","number",true,'min="0" step=".01')}</div>
+      ${field("units","روز کارکرد / هفته","22","number",true,'min=".01" step=".01"')}
+      ${field("rate","نرخ قرارداد (AFN)",e.rate,"number",true,'min=".01" step=".01"')}
+      ${field("overtime","اضافه‌کاری","0","number",true,'min="0" step=".01"')}
+      ${field("bonus","پاداش","0","number",true,'min="0" step=".01"')}
+      ${field("deductions","کسورات","0","number",true,'min="0" step=".01"')}</div>
       <div class="invoice-total"><span>خالص تخمینی</span><strong id="payroll-total">—</strong></div>
       <div class="field"><label>توضیح</label><textarea name="note" rows="2"></textarea></div>
       <div class="notice">روزانه: نرخ × روز؛ هفتگی: نرخ × تعداد هفته؛ ماهانه: نرخ × روز دوره ÷ ۳۰. معاش ناخالص، کسورات و مانده پرداختنی جداگانه ثبت می‌شوند.</div>`;
@@ -448,7 +456,7 @@
     if(!available.length){toast("کارمند ماندهٔ معاش ندارد؛ ابتدا دوره ثبت کنید.",true);return;}
     const body=`<div class="form-grid">${select("employeeId","کارمند",available.map(e=>({value:e.id,label:`${e.name} · مانده ${money(employeeDue(e.id))}`})),available[0].id)}
       ${select("kind","نوع پرداخت",[{value:"salary",label:"پرداخت معاش"},{value:"advance",label:"مساعده"}])}
-      ${dateInput("date")}${field("amount","مبلغ","", "number",true,'min=".01" step=".01')}
+      ${dateInput("date")}${field("amount","مبلغ","", "number",true,'min=".01" step=".01"')}
       ${select("accountId","روش / حساب",state.accounts.map(a=>({value:a.id,label:`${a.name} · ${a.type==="cash"?"نقدی":"بانکی"}`})),state.accounts[0].id)}</div>
       ${field("receipt","شماره رسید","","text",false)}<div class="field"><label>توضیحات</label><textarea name="note" rows="2"></textarea></div>`;
     modal("پرداخت معاش / مساعده",formWrap("salary-pay-form",body,"ثبت پرداخت"));
@@ -457,14 +465,14 @@
     const open=state.invoices.filter(i=>invoiceDue(i)>.009);
     if(!open.length){toast("فاکتور باز برای تسویه موجود نیست.",true);return;}
     const body=`<div class="form-grid">${select("invoiceId","فاکتور",open.map(i=>({value:i.id,label:`${i.number} · ${person(i.partyId)?.name||""} · ${money(invoiceDue(i))}`})),open[0].id)}
-      ${dateInput("date")}${field("amount","مبلغ پرداخت","", "number",true,'min=".01" step=".01')}
+      ${dateInput("date")}${field("amount","مبلغ پرداخت","", "number",true,'min=".01" step=".01"')}
       ${select("accountId","حساب دریافت / پرداخت",state.accounts.map(a=>({value:a.id,label:`${a.name} · ${a.type==="cash"?"نقدی":"بانکی"}`})),state.accounts[0].id)}</div>
       ${field("receipt","شماره رسید","","text",false)}<div class="field"><label>توضیحات</label><textarea name="note"></textarea></div>`;
     modal("دریافت / پرداخت فاکتور",formWrap("payment-form",body,"ثبت پرداخت"));
   }
   function accountForm() {
     const body=`<div class="form-grid">${field("name","نام حساب")}${select("type","نوع حساب",[{value:"cash",label:"صندوق"},{value:"bank",label:"بانک"}],"cash")}
-      ${field("opening","موجودی افتتاحیه","0","number",true,'min="0" step=".01')}</div><div class="notice">موجودی افتتاحیه در مقابل سرمایهٔ افتتاحیه ثبت می‌شود.</div>`;
+      ${field("opening","موجودی افتتاحیه","0","number",true,'min="0" step=".01"')}</div><div class="notice">موجودی افتتاحیه در مقابل سرمایهٔ افتتاحیه ثبت می‌شود.</div>`;
     modal("افزودن حساب نقدی / بانکی",formWrap("account-form",body,"ثبت حساب"));
   }
   function transferForm() {
@@ -472,15 +480,77 @@
     const body=`<div class="form-grid">${dateInput("date")}
       ${select("fromId","از حساب",state.accounts.map(a=>({value:a.id,label:a.name})),state.accounts[0].id)}
       ${select("toId","به حساب",state.accounts.map(a=>({value:a.id,label:a.name})),state.accounts[1].id)}
-      ${field("amount","مبلغ","", "number",true,'min=".01" step=".01')}</div>
+      ${field("amount","مبلغ","", "number",true,'min=".01" step=".01"')}</div>
       <div class="field"><label>شرح</label><textarea name="note"></textarea></div>
       <div class="notice">انتقال داخلی درآمد/هزینه نیست و با سند دوطرفه بین حساب‌ها ثبت می‌شود.</div>`;
     modal("انتقال داخلی",formWrap("transfer-form",body,"ثبت انتقال"));
   }
+  function expenseAccounts() {
+    const defaults=["هزینه معاش","بهای تمام‌شده فروش","هزینه: کرایه","هزینه: حقوق","هزینه: حمل‌ونقل","هزینه: قبوض","هزینه: تدارکات","هزینه: مالیات","هزینه: سایر هزینه"];
+    const names=new Set([...defaults,...state.ledger.flatMap(d=>d.lines.map(x=>x.account))]);
+    return [...names].filter(name=>name.startsWith("هزینه")||name.startsWith("بهای تمام‌شده")||name.startsWith("زیان")).sort((a,b)=>a.localeCompare(b,"fa"));
+  }
+  function budgetForm(id) {
+    const old=id?state.budgets.find(x=>x.id===id):null, names=expenseAccounts();
+    const body=`<div class="form-grid"><div class="field"><label>ماه مالی *</label><input name="month" type="month" value="${esc(old?.month||advancedMonth)}" required></div>
+      ${select("account","حساب هزینه",names.map(name=>({value:name,label:name})),old?.account||names[0])}
+      ${field("amount","بودجه (AFN)",old?.amount||"","number",true,'min=".01" step=".01"')}</div>
+      <div class="notice">بودجه برای هر حساب و ماه یکتا است؛ عملکرد واقعی از گردش ثبت‌شده در دفتر روزنامه محاسبه می‌شود.</div>`;
+    modal(old?"ویرایش بودجه":"تعریف بودجه",formWrap("budget-form",`<input type="hidden" name="id" value="${old?.id||""}">${body}`,old?"ذخیره":"ثبت بودجه"));
+  }
+  function reconciliationCandidates(accountId, throughDate, currentId) {
+    const a=account(accountId);if(!a)return [];
+    const completed=state.reconciliations.filter(x=>x.status==="balanced"&&x.accountId===accountId&&x.id!==currentId&&x.asOf<=throughDate).sort((x,y)=>y.asOf.localeCompare(x.asOf));
+    const previous=completed[0]||null;
+    const cleared=new Set(completed.flatMap(x=>x.selectedIds||[]));
+    const docs=state.ledger.filter(d=>d.date<=throughDate&&!cleared.has(d.id))
+      .map(d=>({doc:d,amount:d.lines.filter(x=>x.account===a.name).reduce((sum,x)=>sum+x.debit-x.credit,0)}))
+      .filter(x=>Math.abs(x.amount)>.009).sort((x,y)=>x.doc.date.localeCompare(y.doc.date));
+    return {previous,docs};
+  }
+  function reconciliationForm(accountId) {
+    const accounts=state.accounts.filter(a=>a.type==="bank"||a.type==="cash");
+    if(!accounts.length){toast("ابتدا حساب بانکی یا صندوق ایجاد کنید.",true);return;}
+    const selected=accountId||accounts.find(a=>a.type==="bank")?.id||accounts[0].id;
+    const draft=state.reconciliations.find(x=>x.accountId===selected&&x.status==="draft");
+    const body=`<div class="form-grid">${select("accountId","حساب بانکی / صندوق",accounts.map(a=>({value:a.id,label:a.name})),selected)}
+      ${dateInput("asOf",draft?.asOf||today,"تاریخ قطع صورت‌حساب")}
+      ${field("statementBalance","ماندهٔ صورت‌حساب بانک (AFN)",draft?.statementBalance||"","number",true,'step=".01"')}</div>
+      <div class="notice">اسناد تسویه‌نشده تا تاریخ قطع نمایش داده می‌شوند؛ اقلام باز از تطبیق قبلی نیز برای تطبیق بعدی حفظ می‌شوند.</div>
+      <div id="reconcile-summary" class="invoice-total"></div><div id="reconcile-items"></div>
+      <input type="hidden" name="id" value="${draft?.id||""}">`;
+    modal("تطبیق بانکی",formWrap("reconciliation-form",body,"محاسبه و ذخیرهٔ تطبیق"),true);
+    updateReconciliationForm();
+  }
+  function updateReconciliationForm() {
+    const form=$("#reconciliation-form");if(!form)return;
+    const accountId=form.elements.accountId.value,date=form.elements.asOf.value;
+    let through;try{through=parseDate(date)}catch(_){$("#reconcile-items").innerHTML=empty("تاریخ قطع معتبر وارد کنید.");return;}
+    const result=reconciliationCandidates(accountId,through,form.elements.id.value||null);
+    const previous=result.previous,prior=previous?previous.statementBalance:0;
+    const pending=state.reconciliations.find(x=>x.id===form.elements.id.value&&x.accountId===accountId);
+    if(form.elements.id.value&&!pending)form.elements.id.value="";
+    const selected=new Set(pending?.selectedIds||[]);
+    $("#reconcile-summary").innerHTML=`ماندهٔ تطبیق قبلی: <strong>${money(prior)}</strong> · ${previous?dateText(previous.asOf):"بدون تطبیق قبلی"}`;
+    $("#reconcile-items").innerHTML=table(["انتخاب","تاریخ","سند","شرح","تغییر حساب"],result.docs.map(({doc,amount:value})=>`<tr><td><input type="checkbox" name="clearedIds" value="${esc(doc.id)}" ${selected.has(doc.id)?"checked":""}></td><td>${dateText(doc.date)}</td><td>${esc(doc.reference)}</td><td>${esc(doc.description)}</td><td class="${value<0?"negative":"positive"}">${money(value)}</td></tr>`));
+    form.dataset.priorBalance=String(prior);
+    form.dataset.candidateIds=JSON.stringify(result.docs.map(x=>x.doc.id));
+  }
+  function periodCloseForm() {
+    const body=`<div class="field"><label>ماه مالی برای بستن *</label><input name="month" type="month" value="${esc(advancedMonth)}" required></div>
+      <div class="notice">بستن دوره، اسناد تاریخی را قفل می‌کند و اجازهٔ ثبت یا ویرایش سند با تاریخ همان ماه را نمی‌دهد. برای اصلاح، دوره را با ثبت دلیل بازگشایی کنید.</div>`;
+    modal("بستن دورهٔ مالی",formWrap("period-close-form",body,"بررسی و بستن دوره"));
+  }
+  function periodReopenForm(month) {
+    const body=`<div class="field"><label>ماه مالی</label><input value="${esc(month)}" readonly></div>
+      <div class="field"><label>دلیل بازگشایی *</label><textarea name="reason" rows="3" required maxlength="500"></textarea></div>
+      <div class="notice warn">بازگشایی اجازهٔ ثبت و اصلاح اسناد این دوره را می‌دهد. دلیل در تاریخچهٔ تغییرات نگهداری می‌شود.</div>`;
+    modal("بازگشایی دورهٔ مالی",formWrap("period-reopen-form",body,"ثبت دلیل و بازگشایی"));
+  }
   function adjustmentForm() {
     const body=`<div class="form-grid">${select("productId","کالا",state.products.map(p=>({value:p.id,label:`${p.name} · ${fmt(p.qty)} عدد`})),state.products[0]?.id)}
-      ${dateInput("date")}${field("change","تغییر تعداد؛ مثبت یا منفی","","number",true,'step=".01')}
-      ${field("cost","بهای هر واحد",product(state.products[0]?.id)?.cost||0,"number",true,'min="0" step=".01')}</div>
+      ${dateInput("date")}${field("change","تغییر تعداد؛ مثبت یا منفی","","number",true,'step=".01"')}
+      ${field("cost","بهای هر واحد",product(state.products[0]?.id)?.cost||0,"number",true,'min="0" step=".01"')}</div>
       <div class="field"><label>علت</label><textarea name="note"></textarea></div>`;
     modal("اصلاح موجودی",formWrap("adjust-form",body,"ثبت اصلاح"));
   }
@@ -632,6 +702,35 @@
       <div class="panel table-panel" style="margin-bottom:15px"><div class="table-toolbar"><h2 class="panel-title">تراز آزمایشی</h2></div>${table(["حساب","بدهکار","بستانکار","مانده"],trial.map(x=>`<tr><td>${esc(x.name)}</td><td>${money(x.d)}</td><td>${money(x.c)}</td><td>${money(Math.abs(x.d-x.c))} ${x.d>=x.c?"بدهکار":"بستانکار"}</td></tr>`))}</div>
       <div class="panel table-panel"><div class="table-toolbar"><h2 class="panel-title">فروش، خرید و ماندهٔ طرف‌حساب‌ها</h2></div>${invoiceRows(invoices)}</div>`;
   }
+  function advancedPage() {
+    const budgets=state.budgets.filter(x=>x.month===advancedMonth).sort((a,b)=>a.account.localeCompare(b.account,"fa"));
+    const locks=[...state.periodLocks].sort((a,b)=>b.month.localeCompare(a.month));
+    const recs=[...state.reconciliations].sort((a,b)=>b.asOf.localeCompare(a.asOf));
+    const budgetRows=budgets.map(b=>{
+      const actual=monthAccountBalance(b.month,b.account);
+      const remaining=b.amount-actual,rate=b.amount?actual/b.amount*100:0;
+      return `<tr><td class="primary-cell">${esc(b.account)}</td><td>${money(b.amount)}</td><td>${money(actual)}</td><td class="${remaining<0?"negative":"positive"}">${money(remaining)}</td><td>${fmt(rate)}٪</td><td><button class="btn small" data-action="edit-budget" data-id="${b.id}">ویرایش</button> <button class="btn small danger" data-action="delete-budget" data-id="${b.id}">حذف</button></td></tr>`;
+    });
+    const agingAsOf=filter.to||today, aging=[0,0,0,0],agingRows=[];
+    for(const p of state.parties.filter(x=>x.kind==="customer"||x.kind==="supplier")){
+      const buckets=[0,0,0,0];
+      state.invoices.filter(i=>i.partyId===p.id&&i.date<=agingAsOf&&invoiceDueAsOf(i,agingAsOf)>.009).forEach(i=>{
+        const days=Math.max(0,Math.floor((new Date(agingAsOf+"T12:00:00")-new Date(i.date+"T12:00:00"))/86400000));
+        const index=days<=30?0:days<=60?1:days<=90?2:3;buckets[index]+=invoiceDueAsOf(i,agingAsOf);
+      });
+      if(buckets.some(x=>x>.009)){
+        buckets.forEach((v,i)=>aging[i]+=v);
+        agingRows.push(`<tr><td class="primary-cell">${esc(p.name)}</td><td>${p.kind==="customer"?"دریافتنی":"پرداختنی"}</td>${buckets.map(x=>`<td>${money(x)}</td>`).join("")}<td>${money(buckets.reduce((s,x)=>s+x,0))}</td></tr>`);
+      }
+    }
+    const accountNet=state.ledger.reduce((sum,d)=>sum+d.lines.reduce((inner,x)=>inner+x.debit-x.credit,0),0);
+    return pageHeading("کنترل‌های پیشرفته","بودجه‌بندی عملیاتی، تطبیق بانکی، بستن دوره و سن مطالبات",`<button class="btn" data-action="close-period">◷ بستن دوره</button><button class="btn" data-action="reconcile">⇄ تطبیق بانکی</button><button class="btn primary" data-action="new-budget">＋ بودجه</button>`)
+      +`<div class="notice ${Math.abs(accountNet)<.01?"":"error"}">کنترل دفتر کل: ${Math.abs(accountNet)<.01?"دفتر از نظر بدهکار و بستانکار متوازن است.":"اختلاف دفتر شناسایی شد؛ گزارش حسابداری را بررسی کنید."} · دوره‌های بسته‌شده از ثبت تاریخ‌گذشته محافظت می‌شوند.</div>
+      <div class="panel" style="margin-bottom:15px"><div class="table-toolbar"><div><h2 class="panel-title">بودجه در برابر عملکرد واقعی</h2><div class="panel-sub">هزینهٔ واقعی مستقیماً از دفتر روزنامه جمع می‌شود.</div></div><div class="filter-row"><input id="advanced-month" type="month" value="${esc(advancedMonth)}"><button class="btn small" data-action="new-budget">＋ تعریف بودجه</button></div></div>${table(["حساب هزینه","بودجه","عملکرد واقعی","باقی‌مانده","مصرف","عملیات"],budgetRows)}</div>
+      <div class="panel" style="margin-bottom:15px"><div class="table-toolbar"><div><h2 class="panel-title">تطبیق بانک / صندوق</h2><div class="panel-sub">تطبیق‌ها بر اساس گردش دفتر کل و تاریخ قطع نگهداری می‌شوند.</div></div><button class="btn small" data-action="reconcile">شروع تطبیق</button></div>${table(["حساب","تاریخ قطع","مانده صورت‌حساب","اختلاف","وضعیت",""],recs.map(x=>`<tr><td>${esc(accName(x.accountId))}</td><td>${dateText(x.asOf)}</td><td>${money(x.statementBalance)}</td><td>${money(x.difference)}</td><td><span class="badge ${x.status==="balanced"?"":"warn"}">${x.status==="balanced"?"تأییدشده":"پیش‌نویس / اختلاف"}</span></td><td>${x.status==="draft"?`<button class="btn small" data-action="continue-reconciliation" data-id="${x.id}">ادامه</button>`:"—"}</td></tr>`))}</div>
+      <div class="panel" style="margin-bottom:15px"><div class="table-toolbar"><div><h2 class="panel-title">دوره‌های مالی</h2><div class="panel-sub">دورهٔ بسته در برابر ویرایش یا ثبت سند تاریخی محافظت می‌شود.</div></div><button class="btn small" data-action="close-period">بستن ماه</button></div>${table(["ماه","وضعیت","زمان عملیات",""],locks.map(x=>`<tr><td>${esc(x.month)}</td><td><span class="badge ${x.status==="locked"?"warn":""}">${x.status==="locked"?"بسته":"باز"}</span></td><td>${x.updatedAt?new Intl.DateTimeFormat("fa-IR",{dateStyle:"short",timeStyle:"short"}).format(new Date(x.updatedAt)):"—"}</td><td>${x.status==="locked"?`<button class="btn small danger" data-action="reopen-period" data-id="${esc(x.month)}">بازگشایی</button>`:"—"}</td></tr>`))}</div>
+      <div class="panel"><div class="table-toolbar"><div><h2 class="panel-title">تحلیل سنی مطالبات و بدهی‌ها</h2><div class="panel-sub">سن فاکتورهای باز تا ${dateText(agingAsOf)}؛ بازه‌ها به روز محاسبه می‌شوند.</div></div></div>${table(["طرف‌حساب","نوع","۰–۳۰ روز","۳۱–۶۰ روز","۶۱–۹۰ روز","بیش از ۹۰ روز","جمع"],[...agingRows,`<tr><td class="primary-cell">جمع کل</td><td>—</td>${aging.map(x=>`<td><b>${money(x)}</b></td>`).join("")}<td><b>${money(aging.reduce((s,x)=>s+x,0))}</b></td></tr>`])}</div>`;
+  }
   function settingsPage() {
     return pageHeading("تنظیمات و پشتیبان","اطلاعات شرکت، تقویم، بازیابی، امنیت و سابقه")
       +`<div class="settings-grid"><div class="panel settings-card"><h3>مشخصات شرکت</h3>${formWrap("company-form",`${field("company","نام شرکت",state.company)}${select("calendar","تقویم نمایشی",[{value:"jalali",label:"هجری شمسی"},{value:"gregorian",label:"میلادی"}],state.settings.calendar)}`,"ذخیره")}</div>
@@ -691,7 +790,7 @@
   }
   function capitalLoanForm(kind) {
     const body=`<div class="form-grid">${dateInput("date")}${select("accountId","حساب نقدی / بانکی",state.accounts.map(a=>({value:a.id,label:a.name})),state.accounts[0]?.id)}
-      ${field("amount","مبلغ AFN","","number",true,'min=".01" step=".01')}
+      ${field("amount","مبلغ AFN","","number",true,'min=".01" step=".01"')}
       ${kind==="capital"?select("direction","تغییر سرمایه",[{value:"increase",label:"افزایش"},{value:"decrease",label:"کاهش"}],"increase"):""}
       ${field("reference","طرف / شماره مرجع","","text",false)}</div><div class="field"><label>توضیحات</label><textarea name="note"></textarea></div>
       <div class="notice">${kind==="capital"?"سرمایه با بدهکار/بستانکار متوازن ثبت می‌شود.":kind==="repay"?"بازپرداخت از ماندهٔ وام و موجودی حساب کنترل می‌شود.":"وام دریافتی، بدهی و نقدینگی را هم‌زمان افزایش می‌دهد."}</div>`;
@@ -743,22 +842,77 @@
     return days;
   }
   async function submitForm(form) {
-    window.__SUBMIT_ENTERED__ = form.id;
+    const formType=form.getAttribute("id");
     const v=Object.fromEntries(new FormData(form).entries());
-    if(form.id==="employee-form"){
+    if(formType==="budget-form"){
+      if(!/^\d{4}-\d{2}$/.test(v.month)||Number(v.month.slice(5))<1||Number(v.month.slice(5))>12)throw Error("ماه مالی معتبر انتخاب کنید.");
+      const old=v.id?state.budgets.find(x=>x.id===v.id):null;
+      if(!expenseAccounts().includes(v.account))throw Error("حساب هزینه انتخاب‌شده معتبر نیست.");
+      if(state.budgets.some(x=>x.month===v.month&&x.account===v.account&&x.id!==old?.id))throw Error("برای این حساب و ماه بودجه ثبت شده است.");
+      const item={id:old?.id||uid(),month:v.month,account:v.account,amount:amount(v.amount,"بودجه")};
+      const ok=await commit(()=>{if(old){const before=clone(old);Object.assign(old,item);log("ویرایش","بودجه",old.id,before,old)}else{state.budgets.push(item);log("ثبت","بودجه",item.id,null,item)}},"بودجه ذخیره شد.");
+      if(ok)closeModal();return;
+    }
+    if(formType==="reconciliation-form"){
+      const date=parseDate(v.asOf),a=account(v.accountId);
+      if(!a||!["bank","cash"].includes(a.type))throw Error("حساب بانکی یا صندوق معتبر انتخاب کنید.");
+      const old=v.id?state.reconciliations.find(x=>x.id===v.id&&x.status==="draft"):null;
+      const result=reconciliationCandidates(a.id,date,old?.id||null);
+      if(result.previous&&date<=result.previous.asOf)throw Error("تاریخ قطع باید پس از آخرین تطبیق نهایی باشد.");
+      const available=new Map(result.docs.map(x=>[x.doc.id,x.amount]));
+      const selected=[...form.querySelectorAll('input[name="clearedIds"]:checked')].map(x=>x.value);
+      if(selected.some(id=>!available.has(id)))throw Error("سند انتخاب‌شده خارج از محدودهٔ این تطبیق است.");
+      const clearedMovement=selected.reduce((sum,id)=>sum+available.get(id),0);
+      const priorBalance=result.previous?.statementBalance||0,statementBalance=Number(faDigits(v.statementBalance));
+      if(!Number.isFinite(statementBalance))throw Error("ماندهٔ صورت‌حساب معتبر نیست.");
+      const difference=Math.round((statementBalance-priorBalance-clearedMovement)*100)/100;
+      const item={id:old?.id||uid(),accountId:a.id,asOf:date,statementBalance,priorBalance,selectedIds:selected,clearedMovement,difference,status:Math.abs(difference)<.01?"balanced":"draft",updatedAt:new Date().toISOString()};
+      const ok=await commit(()=>{
+        if(old){const before=clone(old);Object.assign(old,item);log("به‌روزرسانی","تطبیق بانکی",old.id,before,old)}
+        else{state.reconciliations.push(item);log("ثبت","تطبیق بانکی",item.id,null,item)}
+      },item.status==="balanced"?"تطبیق بانکی متوازن و نهایی شد.":"پیش‌نویس ذخیره شد؛ اسناد و ماندهٔ صورت‌حساب را بررسی کنید.");
+      if(ok)closeModal();return;
+    }
+    if(formType==="period-close-form"){
+      const month=v.month;
+      if(!/^\d{4}-\d{2}$/.test(month)||Number(month.slice(5))<1||Number(month.slice(5))>12)throw Error("ماه مالی معتبر انتخاب کنید.");
+      if(state.periodLocks.some(x=>x.month===month&&x.status==="locked"))throw Error("این دوره قبلاً بسته شده است.");
+      verifyLedger();
+      const docs=state.ledger.filter(x=>x.date.slice(0,7)===month);
+      if(docs.some(x=>!balanced(x.lines)))throw Error("دوره سند نامتوازن دارد؛ بستن متوقف شد.");
+      const ok=await commit(()=>{
+        const row=state.periodLocks.find(x=>x.month===month);
+        if(row){row.status="locked";row.updatedAt=new Date().toISOString()}
+        else state.periodLocks.push({month,status:"locked",updatedAt:new Date().toISOString()});
+        log("بستن دوره","دوره مالی",month,null,{documents:docs.length});
+      },`دورهٔ ${month} بسته شد؛ اسناد آن قابل تغییر نیستند.`);
+      if(ok)closeModal();return;
+    }
+    if(formType==="period-reopen-form"){
+      const month=form.querySelector("input[readonly]").value,reason=v.reason.trim();
+      if(!reason)throw Error("برای بازگشایی دوره، ثبت دلیل الزامی است.");
+      const row=state.periodLocks.find(x=>x.month===month&&x.status==="locked");
+      if(!row)throw Error("این دوره دیگر بسته نیست.");
+      const ok=await commit(()=>{
+        const before=clone(row);row.status="open";row.updatedAt=new Date().toISOString();
+        log("بازگشایی دوره","دوره مالی",month,before,{...row,reason});
+      },`دورهٔ ${month} بازگشایی شد؛ دلیل در تاریخچه ثبت شد.`);
+      if(ok)closeModal();return;
+    }
+    if(formType==="employee-form"){
       const old=v.id?employee(v.id):null;
       if(state.employees.some(x=>x.code.toLowerCase()===v.code.trim().toLowerCase()&&x.id!==v.id))throw Error("کد کارمند قبلاً ثبت شده است.");
       const item={id:old?.id||uid(),code:v.code.trim(),name:v.name.trim(),phone:v.phone.trim(),position:v.position.trim(),hireDate:parseDate(v.hireDate),payType:v.payType,rate:amount(v.rate,"نرخ معاش"),status:v.status};
       const ok=await commit(()=>{if(old){const before=clone(old);Object.assign(old,item);log("ویرایش","کارمند",old.id,before,old)}else{state.employees.push(item);log("ثبت","کارمند",item.id,null,item)}},"پروفایل کارمند ذخیره شد.");
       if(ok)closeModal();return;
     }
-    if(form.id==="product-form"){
+    if(formType==="product-form"){
       if(state.products.some(p=>p.sku.toLowerCase()===v.sku.trim().toLowerCase()))throw Error("کد کالا تکراری است.");
       const p={id:uid(),sku:v.sku.trim(),name:v.name.trim(),category:v.category.trim()||"عمومی",qty:amount(v.qty,"موجودی",true),min:amount(v.min,"حداقل",true),cost:amount(v.cost,"بهای خرید",true),price:amount(v.price,"قیمت فروش",true)};
       const ok=await commit(()=>{state.products.push(p);if(p.qty*p.cost)post({id:"stock-opening-"+p.id,date:today,reference:p.sku,description:"موجودی افتتاحیهٔ کالا",lines:[{account:"موجودی کالا",debit:p.qty*p.cost,credit:0},{account:"سرمایهٔ افتتاحیه",debit:0,credit:p.qty*p.cost}]});log("ثبت","کالا",p.id,null,p)},"کالا ثبت شد.");
       if(ok)closeModal();return;
     }
-    if(form.id==="party-form"){
+    if(formType==="party-form"){
       const old=v.id?person(v.id):null;
       if(old){const ok=await commit(()=>{const before=clone(old);old.name=v.name.trim();old.phone=v.phone.trim();log("ویرایش","طرف‌حساب",old.id,before,old)},"مشخصات طرف‌حساب ویرایش شد.");if(ok)closeModal();return;}
       const opening=amount(v.opening,"ماندهٔ افتتاحیه",true)*(v.kind==="customer"?1:-1);
@@ -766,7 +920,7 @@
       const ok=await commit(()=>{state.parties.push(p);if(opening){const n=Math.abs(opening);post({id:"party-opening-"+p.id,date:today,reference:p.id,description:"ماندهٔ افتتاحیهٔ طرف‌حساب",lines:opening>0?[{account:"حساب‌های دریافتنی",debit:n,credit:0},{account:"سرمایهٔ افتتاحیه",debit:0,credit:n}]:[{account:"سرمایهٔ افتتاحیه",debit:n,credit:0},{account:"حساب‌های پرداختنی",debit:0,credit:n}]});}log("ثبت","طرف‌حساب",p.id,null,p)},"طرف‌حساب ثبت شد.");
       if(ok)closeModal();return;
     }
-    if(form.id==="invoice-form"){
+    if(formType==="invoice-form"){
       const old=v.id?invoice(v.id):null;
       if(!v.number.trim())throw Error("شمارهٔ فاکتور الزامی است.");
       assertUnique(v.number.trim(),old?.id);
@@ -779,6 +933,7 @@
       const ok=await commit(()=>{
         if(old){
           const before=clone(old);
+          assertPeriodOpen(old.date);
           if(invoicePaid(old.id)>doc.total+.009)throw Error("مبلغ جدید از پرداخت‌های قبلی کمتر است.");
           productChange(old,-1);state.ledger=state.ledger.filter(x=>x.id!=="invoice-"+old.id);
           Object.assign(old,doc);productChange(old,1);invoiceJournal(old);log("ویرایش","فاکتور",old.id,before,old);
@@ -792,7 +947,7 @@
       },"فاکتور و سند حسابداری ذخیره شد.");
       if(ok)closeModal();return;
     }
-    if(form.id==="payment-form"){
+    if(formType==="payment-form"){
       const inv=invoice(v.invoiceId);if(!inv)throw Error("فاکتور انتخاب‌شده وجود ندارد.");
       const amountValue=amount(v.amount,"مبلغ پرداخت");
       if(amountValue>invoiceDue(inv)+.009)throw Error("مبلغ از ماندهٔ فاکتور بیشتر است.");
@@ -802,13 +957,14 @@
       const ok=await commit(()=>{state.payments.push(p);paymentJournal(p,inv);log("ثبت","پرداخت فاکتور",p.id,null,p)},"پرداخت ثبت شد.");
       if(ok)closeModal();return;
     }
-    if(form.id==="finance-form"){
+    if(formType==="finance-form"){
       const old=v.id?state.events.find(x=>x.id===v.id):null;
       const value=amount(v.amount,"مبلغ");
       assertUnique(v.receipt,old?.id);
       const item={id:old?.id||uid(),date:parseDate(v.date),type:v.type,title:v.title.trim(),category:v.category,amount:value,party:v.party.trim(),method:account(v.accountId)?.type||"cash",accountId:v.accountId,receipt:v.receipt.trim(),note:v.note.trim()};
       const ok=await commit(()=>{
         if(old){
+          assertPeriodOpen(old.date);
           state.ledger=state.ledger.filter(x=>x.id!=="event-"+old.id);
           if(item.type==="expense"&&ledgerBalance(accName(item.accountId))<item.amount-.009)throw Error("موجودی صندوق/بانک برای هزینه کافی نیست.");
           const before=clone(old);Object.assign(old,item);financeJournal(old);log("ویرایش","درآمد/هزینه",old.id,before,old);
@@ -819,7 +975,7 @@
       },old?"تراکنش مالی ویرایش شد.":"تراکنش مالی ثبت شد.");
       if(ok)closeModal();return;
     }
-    if(form.id==="payroll-form"){
+    if(formType==="payroll-form"){
       const emp=employee(v.employeeId);if(!emp||emp.status!=="active")throw Error("کارمند فعال انتخاب کنید.");
       const start=parseDate(v.startDate),end=parseDate(v.endDate),days=dateRangeDays(start,end);
       if(state.payrolls.some(p=>p.employeeId===emp.id&&start<=p.endDate&&end>=p.startDate))throw Error("دورهٔ معاش با دورهٔ ثبت‌شده هم‌پوشانی دارد.");
@@ -830,7 +986,7 @@
       const ok=await commit(()=>{state.payrolls.push(p);payrollJournal(p);log("ثبت","دوره معاش",p.id,null,p)},"دورهٔ معاش ثبت شد.");
       if(ok)closeModal();return;
     }
-    if(form.id==="salary-pay-form"){
+    if(formType==="salary-pay-form"){
       const emp=employee(v.employeeId),value=amount(v.amount,"مبلغ");
       if(!emp||value>employeeDue(emp.id)+.009)throw Error("مبلغ از ماندهٔ معاش کارمند بیشتر است.");
       if(value>ledgerBalance(accName(v.accountId))+.009)throw Error("موجودی حساب برای این پرداخت کافی نیست.");
@@ -839,7 +995,7 @@
       const ok=await commit(()=>{state.salaryPayments.push(p);salaryJournal(p);log("ثبت",p.kind==="advance"?"مساعده":"پرداخت معاش",p.id,null,p)},"پرداخت معاش ثبت شد.");
       if(ok)closeModal();return;
     }
-    if(form.id==="adjust-form"){
+    if(formType==="adjust-form"){
       const p=product(v.productId),change=Number(faDigits(v.change)),unit=amount(v.cost,"بهای واحد",true);
       if(!p||!Number.isFinite(change)||Math.abs(change)<.00001)throw Error("کالا و تغییر موجودی لازم است.");
       if(p.qty+change<0)throw Error("موجودی نمی‌تواند منفی شود.");
@@ -851,27 +1007,27 @@
       },"موجودی انبار اصلاح شد.");
       if(ok)closeModal();return;
     }
-    if(form.id==="account-form"){
+    if(formType==="account-form"){
       if(state.accounts.some(a=>a.name.trim().toLowerCase()===v.name.trim().toLowerCase()))throw Error("نام حساب تکراری است.");
       const opening=amount(v.opening,"موجودی افتتاحیه",true),a={id:uid(),name:v.name.trim(),type:v.type,opening};
       const ok=await commit(()=>{state.accounts.push(a);if(opening)post({id:"account-opening-"+a.id,date:today,reference:a.id,description:"موجودی افتتاحیهٔ حساب",lines:[{account:a.name,debit:opening,credit:0},{account:"سرمایهٔ افتتاحیه",debit:0,credit:opening}]});log("ثبت","حساب",a.id,null,a)},"حساب ثبت شد.");
       if(ok)closeModal();return;
     }
-    if(form.id==="transfer-form"){
+    if(formType==="transfer-form"){
       if(v.fromId===v.toId)throw Error("حساب مبدأ و مقصد باید متفاوت باشد.");
       const value=amount(v.amount,"مبلغ انتقال");if(ledgerBalance(accName(v.fromId))<value)throw Error("موجودی حساب مبدأ کافی نیست.");
       const t={id:uid(),date:parseDate(v.date),fromId:v.fromId,toId:v.toId,amount:value,note:v.note.trim()};
       const ok=await commit(()=>{state.transfers.push(t);post({id:"transfer-"+t.id,date:t.date,reference:t.id,description:"انتقال داخلی",lines:[{account:accName(t.toId),debit:value,credit:0},{account:accName(t.fromId),debit:0,credit:value}]});log("ثبت","انتقال",t.id,null,t)},"انتقال داخلی ثبت شد.");
       if(ok)closeModal();return;
     }
-    if(form.id==="journal-form"){
+    if(formType==="journal-form"){
       const lines=[...form.querySelectorAll(".journal-line")].map(x=>({account:x.querySelector(".j-account").value.trim(),debit:amount(x.querySelector(".j-debit").value||0,"بدهکار",true),credit:amount(x.querySelector(".j-credit").value||0,"بستانکار",true)})).filter(x=>x.account&&(x.debit||x.credit));
       if(!balanced(lines))throw Error("قید دستی نامتوازن است یا دست‌کم دو سطر لازم دارد.");
       const date=parseDate(v.date),id=uid();
       const ok=await commit(()=>{post({id:"manual-"+id,date,reference:"قید-"+id,description:v.note.trim(),lines});log("ثبت","قید دستی",id,null,{date,note:v.note,lines})},"سند متوازن ثبت شد.");
       if(ok)closeModal();return;
     }
-    if(form.id==="capital-form"){
+    if(formType==="capital-form"){
       const value=amount(v.amount,"مبلغ"),a=accName(v.accountId),kind=v.kind;
       if(kind==="repay"){
         const due=-ledgerBalance("وام پرداختنی");
@@ -884,11 +1040,11 @@
       const ok=await commit(()=>{post({id:"capital-"+id,date,reference:v.reference||id,description:v.note||"سرمایه / وام",lines});log("ثبت","سرمایه/وام",id,null,{kind,value})},"سند سرمایه / وام ثبت شد.");
       if(ok)closeModal();return;
     }
-    if(form.id==="company-form"){
+    if(formType==="company-form"){
       const ok=await commit(()=>{const before=state.company;state.company=v.company.trim();state.settings.calendar=v.calendar;log("ویرایش","تنظیمات",state.company,{company:before},{company:state.company})},"تنظیمات ذخیره شد.");
       return;
     }
-    if(form.id==="pin-form"){
+    if(formType==="pin-form"){
       if(v.pin.length<6||v.pin!==v.confirmPin)throw Error("رمز باید حداقل ۶ نویسه باشد و با تکرار آن یکسان باشد.");
       if(!crypto?.subtle)throw Error("رمزنگاری امن در این مرورگر موجود نیست.");
       const salt=crypto.getRandomValues(new Uint8Array(16));
@@ -898,7 +1054,7 @@
       const ok=await commit(()=>{state.security={salt:btoa(String.fromCharCode(...salt)),hash};log("تنظیم","رمز",state.company,null,{enabled:true})},"رمز رابط تنظیم شد.");
       if(ok)closeModal();return;
     }
-    if(form.id==="unlock-form"){
+    if(formType==="unlock-form"){
       if(!crypto?.subtle)throw Error("قفل برنامه در مرورگر فعلی باز نمی‌شود.");
       const salt=Uint8Array.from(atob(state.security.salt),c=>c.charCodeAt(0));
       const key=await crypto.subtle.importKey("raw",new TextEncoder().encode(v.pin),"PBKDF2",false,["deriveBits"]);
@@ -912,6 +1068,7 @@
     const x=state.events.find(e=>e.id===id);if(!x)return;
     if(!confirm(`سند «${x.title}» با مبلغ ${money(x.amount)} حذف شود؟ تاریخچهٔ حذف باقی می‌ماند.`))return;
     const ok=await commit(()=>{
+      assertPeriodOpen(x.date);
       if(x.type==="income"&&ledgerBalance(accName(x.accountId))-x.amount<-.009)throw Error("حذف این درآمد موجودی حساب را منفی می‌کند.");
       const before=clone(x);state.events=state.events.filter(e=>e.id!==id);state.ledger=state.ledger.filter(d=>d.id!=="event-"+id);log("حذف","درآمد/هزینه",id,before,null);
     },"سند حذف و در تاریخچه ثبت شد.");
@@ -921,7 +1078,7 @@
     const i=invoice(id);if(!i)return;
     if(state.payments.some(p=>p.invoiceId===id)){toast("این فاکتور پرداخت مرتبط دارد؛ برای محافظت از سوابق حذف نمی‌شود.",true);return;}
     if(!confirm(`فاکتور ${i.number} حذف شود؟ موجودی و دفتر روزنامه برگردانده می‌شود.`))return;
-    const ok=await commit(()=>{const before=clone(i);productChange(i,-1);state.invoices=state.invoices.filter(x=>x.id!==id);state.ledger=state.ledger.filter(x=>x.id!=="invoice-"+id);log("حذف","فاکتور",id,before,null)},"فاکتور حذف شد.");
+    const ok=await commit(()=>{assertPeriodOpen(i.date);const before=clone(i);productChange(i,-1);state.invoices=state.invoices.filter(x=>x.id!==id);state.ledger=state.ledger.filter(x=>x.id!=="invoice-"+id);log("حذف","فاکتور",id,before,null)},"فاکتور حذف شد.");
     if(ok)closeModal();
   }
   async function deleteParty(id) {
@@ -990,7 +1147,7 @@
     const previous=state;
     try{
       state=backup.data;
-      for(const key of ["accounts","parties","employees","payments","payrolls","salaryPayments","events","transfers","audit"])if(!Array.isArray(state[key]))state[key]=[];
+      for(const key of ["accounts","parties","employees","payments","payrolls","salaryPayments","events","transfers","audit","budgets","reconciliations","periodLocks"])if(!Array.isArray(state[key]))state[key]=[];
       state.settings=state.settings||{calendar:"jalali"};state.security=state.security||{salt:"",hash:""};
       verifyLedger();log("بازیابی","پشتیبان",uid(),null,{exportedAt:backup.exportedAt});
       await saveState();locked=!!state.security.hash;render();toast("پشتیبان بازیابی شد.");
@@ -1007,8 +1164,9 @@
     $("#navigation").innerHTML=nav.map(([key,icon,label])=>`<button class="nav-item ${page===key?"active":""}" data-view="${key}"><span class="nav-icon">${icon}</span>${label}</button>`).join("");
     const current=nav.find(x=>x[0]===page);
     $("#crumb").textContent=current?current[2]:"داشبورد";
-    const pages={dashboard,inventory:inventoryPage,parties:partyPage,invoices:invoicePage,employees:employeePage,payroll:payrollPage,cashbook:cashbookPage,ledger:ledgerPage,reports:reportPage,settings:settingsPage};
+    const pages={dashboard,inventory:inventoryPage,parties:partyPage,invoices:invoicePage,employees:employeePage,payroll:payrollPage,cashbook:cashbookPage,ledger:ledgerPage,reports:reportPage,advanced:advancedPage,settings:settingsPage};
     $("#content").innerHTML=pages[page]();
+    bindForms($("#content"));
     $("#globalSearch").value=search;
     $("#globalSearch").placeholder="جست‌وجو در این بخش...";
   }
@@ -1045,6 +1203,20 @@
     if(action==="capital"){capitalLoanForm("capital");return;}
     if(action==="loan"){capitalLoanForm("loan");return;}
     if(action==="loan-repay"){capitalLoanForm("repay");return;}
+    if(action==="new-budget"){budgetForm();return;}
+    if(action==="edit-budget"){budgetForm(id);return;}
+    if(action==="delete-budget"){
+      const b=state.budgets.find(x=>x.id===id);if(!b)return;
+      if(!confirm(`بودجهٔ «${b.account}» برای ${b.month} حذف شود؟`))return;
+      commit(()=>{state.budgets=state.budgets.filter(x=>x.id!==id);log("حذف","بودجه",id,b,null)},"بودجه حذف شد.");return;
+    }
+    if(action==="reconcile"){reconciliationForm();return;}
+    if(action==="continue-reconciliation"){const r=state.reconciliations.find(x=>x.id===id);if(r)reconciliationForm(r.accountId);return;}
+    if(action==="close-period"){periodCloseForm();return;}
+    if(action==="reopen-period"){
+      const row=state.periodLocks.find(x=>x.month===id&&x.status==="locked");if(!row)return;
+      periodReopenForm(id);return;
+    }
     if(action==="print"){window.print();return;}
     if(action==="add-line"){
       const p=state.products[0],tbody=$("#lines");if(!p||!tbody)return;
@@ -1075,7 +1247,6 @@
     }
   }
   function setup() {
-    window.__SETUP_DONE__ = true;
     document.addEventListener("click",event=>{
       const viewButton=event.target.closest("[data-view]");
       if(viewButton&&!locked){page=viewButton.dataset.view;search="";render();return;}
@@ -1106,6 +1277,8 @@
       if(t.id==="report-employee"){filter.employee=t.value;render();}
       if(t.id==="amount-min"){filter.amountMin=t.value;render();}
       if(t.id==="amount-max"){filter.amountMax=t.value;render();}
+      if(t.id==="advanced-month"){advancedMonth=t.value;render();}
+      if(t.closest("#reconciliation-form")&&(t.name==="accountId"||t.name==="asOf"))updateReconciliationForm();
       if(t.classList.contains("line-product")){
         const p=product(t.value),form=$("#invoice-form");if(!p||!form)return;
         t.closest("tr").querySelector(".line-price").value=form.elements.type.value==="sale"?p.price:p.cost;calculateInvoice();
@@ -1136,6 +1309,18 @@
       check("reject duplicate document",rejected&&state.ledger.length===before+1);
       const daily=650*22,net=daily+600+200-300,remaining=net-500;
       check("payroll daily and deductions formula",net===14800&&remaining===14300);
+      check("monthly expense actual is derived from journal",monthAccountBalance(today.slice(0,7),"هزینه معاش")===0);
+      state.invoices.push({id:"aging-test",date:"2026-01-01",total:100});
+      state.payments.push({id:"aging-payment-test",invoiceId:"aging-test",date:"2026-02-15",amount:40});
+      check("aging excludes payments made after its as-of date",invoiceDueAsOf(state.invoices[0],"2026-02-01")===100
+        &&invoiceDueAsOf(state.invoices[0],"2026-03-01")===60);
+      post({id:"test-outstanding-bank-item",date:today,lines:[{account:"تجربه هزینه",debit:1,credit:0},{account:"صندوق نقدی",debit:0,credit:1}]});
+      state.reconciliations.push({id:"test-reconciliation",accountId:"cash-main",asOf:today,statementBalance:35000,status:"balanced",selectedIds:["opening"]});
+      const candidates=reconciliationCandidates("cash-main",today);
+      check("bank reconciliation carries outstanding items forward",candidates.previous?.statementBalance===35000&&candidates.docs.some(x=>x.doc.id==="test-outstanding-bank-item"&&x.amount===-1));
+      state.periodLocks.push({month:today.slice(0,7),status:"locked"});
+      rejected=false;try{post({id:"test-locked-period",date:today,lines:[{account:"A",debit:1,credit:0},{account:"B",debit:0,credit:1}]});}catch(_){rejected=true;}
+      check("closed periods reject new journal entries",rejected);
       const start=new Intl.DateTimeFormat("en-US-u-ca-persian",{year:"numeric",month:"2-digit",day:"2-digit"}).formatToParts(new Date(today+"T12:00:00"));
       const j=Object.fromEntries(start.map(x=>[x.type,x.value]));
       check("Jalali date round-trip",parseDate(`${j.year}/${j.month}/${j.day}`)===today);
@@ -1151,7 +1336,7 @@
       const saved=await readState();
       if(saved)state=saved;
       else {state=seed();bootstrap();await saveState();}
-      for(const key of ["accounts","products","parties","employees","invoices","payments","payrolls","salaryPayments","events","transfers","ledger","audit"])if(!Array.isArray(state[key]))state[key]=[];
+      for(const key of ["accounts","products","parties","employees","invoices","payments","payrolls","salaryPayments","events","transfers","ledger","audit","budgets","reconciliations","periodLocks"])if(!Array.isArray(state[key]))state[key]=[];
       state.settings=state.settings||{calendar:"jalali"};state.security=state.security||{salt:"",hash:""};
       if(!state.company)state.company="شرکت";
       verifyLedger();
