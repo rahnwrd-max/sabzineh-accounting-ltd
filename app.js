@@ -3,9 +3,13 @@
   const DB_NAME = "SabzinehBooks";
   const STORE = "application";
   const STATE_KEY = "v1";
+  const APP_NAME = "QodratPlast";
+  const DEFAULT_WAREHOUSE_ID = "wh-main";
   const TEST_ID = "sabzineh-self-test";
   const nav = [
-    ["dashboard", "▦", "داشبورد"], ["inventory", "▤", "کالا و انبار"],
+    ["dashboard", "▦", "داشبورد"], ["pos", "▣", "صندوق فروش"],
+    ["inventory", "▤", "کالا و انبار"], ["warehouses", "▥", "گدام‌ها"],
+    ["catalog", "▧", "کاتالوگ کالا"],
     ["parties", "♧", "مشتریان و تأمین‌کنندگان"], ["invoices", "▧", "فاکتور خرید و فروش"],
     ["employees", "♙", "کارمندان"], ["payroll", "◉", "معاشات"],
     ["cashbook", "⇄", "صندوق و بانک"], ["ledger", "▥", "دفتر روزنامه"],
@@ -18,7 +22,7 @@
   const clone = value => JSON.parse(JSON.stringify(value));
   const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
   const today = localISO();
-  let db, state, page = "dashboard", search = "", locked = false;
+  let db, state, page = "dashboard", search = "", locked = false, posCart = [], posDraft = false, posWarehouseId = DEFAULT_WAREHOUSE_ID, lastPosInvoiceId = "";
   const filter = { from: "", to: "", invoiceType: "all", invoiceParty: "all", reportType: "all", reportParty: "all", partyKind: "all", employee: "all", amountMin: "", amountMax: "" };
   let advancedMonth = today.slice(0, 7);
 
@@ -88,9 +92,68 @@
     if (!Number.isFinite(n) || (zero ? n < 0 : n <= 0)) throw Error(`${label} باید ${zero ? "صفر یا بیشتر" : "بیشتر از صفر"} باشد.`);
     return Math.round(n * 100) / 100;
   };
+  const quantityAmount = (value,label="تعداد") => {
+    const n=Number(faDigits(value));
+    if(!Number.isFinite(n)||n<=0)throw Error(`${label} باید بیشتر از صفر باشد.`);
+    return Math.round(n*10000)/10000;
+  };
   const person = id => state.parties.find(x => x.id === id);
   const employee = id => state.employees.find(x => x.id === id);
   const product = id => state.products.find(x => x.id === id);
+  const productUnits = p => [p.baseUnit || "عدد", ...Object.keys(p.unitConversions || {})];
+  const unitFactor = (p, unit) => unit === (p.baseUnit || "عدد") ? 1 : Number((p.unitConversions || {})[unit]);
+  const warehouse = id => state.warehouses.find(x => x.id === id);
+  const warehouseOptions = current => state.warehouses.filter(x => x.active !== false).map(x =>
+    `<option value="${esc(x.id)}" ${x.id === current ? "selected" : ""}>${esc(x.name)}</option>`).join("");
+  function productWarehouseQty(p, warehouseId = DEFAULT_WAREHOUSE_ID) {
+    return Number(p.stockByWarehouse?.[warehouseId] ?? (warehouseId === DEFAULT_WAREHOUSE_ID ? p.qty : 0)) || 0;
+  }
+  function setProductWarehouseQty(p, warehouseId, quantity) {
+    if (!p.stockByWarehouse || typeof p.stockByWarehouse !== "object") p.stockByWarehouse = { [DEFAULT_WAREHOUSE_ID]: Number(p.qty) || 0 };
+    const rounded=Math.round(Number(quantity)*10000)/10000;
+    if(!Number.isFinite(rounded)||rounded<-.00001)throw Error(`موجودی ${p.name} نمی‌تواند منفی شود.`);
+    p.stockByWarehouse[warehouseId] = Math.max(0,rounded);
+    p.qty = Math.round(Object.values(p.stockByWarehouse).reduce((sum, value) => sum + (Number(value) || 0), 0) * 10000) / 10000;
+  }
+  function setProductTotalQty(p, quantity) {
+    const difference = Math.round((quantity - p.qty) * 10000) / 10000;
+    if (difference >= 0) setProductWarehouseQty(p, DEFAULT_WAREHOUSE_ID, productWarehouseQty(p) + difference);
+    else {
+      let remaining = -difference;
+      const locations = [DEFAULT_WAREHOUSE_ID, ...Object.keys(p.stockByWarehouse || {}).filter(id => id !== DEFAULT_WAREHOUSE_ID)];
+      for (const id of locations) {
+        const available = productWarehouseQty(p, id), take = Math.min(available, remaining);
+        if (take) setProductWarehouseQty(p, id, available - take);
+        remaining = Math.round((remaining - take) * 10000) / 10000;
+        if (remaining <= 0.00001) break;
+      }
+      if (remaining > 0.00001) throw Error(`موجودی ${p.name} در گدام‌ها با مقدار CSV سازگار نیست.`);
+    }
+  }
+  function normalizeWarehouseState() {
+    if (!Array.isArray(state.warehouses)) state.warehouses = [];
+    if (!state.warehouses.some(w => w.id === DEFAULT_WAREHOUSE_ID))
+      state.warehouses.unshift({ id: DEFAULT_WAREHOUSE_ID, name: "گدام مرکزی", active: true });
+    if (!Array.isArray(state.warehouseTransfers)) state.warehouseTransfers = [];
+    for (const p of state.products) {
+      const total = Math.max(0, Number(p.qty) || 0);
+      if (!p.stockByWarehouse || typeof p.stockByWarehouse !== "object" || Array.isArray(p.stockByWarehouse)) {
+        p.stockByWarehouse = { [DEFAULT_WAREHOUSE_ID]: total };
+      } else {
+        for (const [id, quantity] of Object.entries(p.stockByWarehouse)) {
+          p.stockByWarehouse[id] = Math.max(0, Number(quantity) || 0);
+          if (!state.warehouses.some(w => w.id === id))
+            state.warehouses.push({ id, name: "گدام واردشده", active: true });
+        }
+        const mappedTotal=Object.values(p.stockByWarehouse).reduce((sum, quantity) => sum + quantity, 0);
+        if (mappedTotal < total)
+          p.stockByWarehouse[DEFAULT_WAREHOUSE_ID] = Number(p.stockByWarehouse[DEFAULT_WAREHOUSE_ID] || 0) + total - mappedTotal;
+        else if (mappedTotal > total) setProductTotalQty(p,total);
+      }
+      p.qty = Math.round(Object.values(p.stockByWarehouse).reduce((sum, quantity) => sum + quantity, 0) * 10000) / 10000;
+    }
+    for (const doc of state.invoices) if (!doc.warehouseId) doc.warehouseId = DEFAULT_WAREHOUSE_ID;
+  }
   const account = id => state.accounts.find(x => x.id === id);
   const invoice = id => state.invoices.find(x => x.id === id);
   const accName = id => account(id) ? account(id).name : "حساب نامشخص";
@@ -111,18 +174,20 @@
   const stockValue = () => state.products.reduce((s, p) => s + p.qty * p.cost, 0);
   const dayInRange = date => (!filter.from || date >= filter.from) && (!filter.to || date <= filter.to);
   const seed = () => ({
-    company: "سبزینه تجارت",
+    company: "قدرت پلاست",
     settings: { calendar: "jalali" },
     security: { salt: "", hash: "" },
+    warehouses: [{ id: DEFAULT_WAREHOUSE_ID, name: "گدام مرکزی", active: true }],
     accounts: [
       { id: "cash-main", name: "صندوق نقدی", type: "cash", opening: 35000 },
       { id: "bank-main", name: "حساب بانکی اصلی", type: "bank", opening: 120000 }
     ],
     products: [
-      { id: "p-rice", sku: "G-1001", name: "برنج باسمتی درجه یک", category: "مواد غذایی", qty: 48, min: 15, cost: 120, price: 160 },
-      { id: "p-oil", sku: "G-1002", name: "روغن آفتابگردان ۵ لیتری", category: "مواد غذایی", qty: 23, min: 10, cost: 350, price: 420 },
-      { id: "p-tea", sku: "G-1003", name: "چای سبز ممتاز", category: "نوشیدنی", qty: 8, min: 12, cost: 180, price: 250 },
-      { id: "p-service", sku: "S-001", name: "خدمت عمومی", category: "خدمات", qty: 0, min: 0, cost: 0, price: 500 }
+      { id: "p-freezer-100", sku: "KP-FZ-100", barcode: "", name: "کیسه فریزر ۱۰۰ گرم ممتاز", category: "کیسه فریزر", qty: 0, min: 0, cost: 0, price: 0, baseUnit: "کارتن", unitConversions: {}, stockByWarehouse: { [DEFAULT_WAREHOUSE_ID]: 0 } },
+      { id: "p-freezer-50", sku: "KP-FZ-050", barcode: "", name: "کیسه فریزر ۵۰ گرم شهزاده", category: "کیسه فریزر", qty: 0, min: 0, cost: 0, price: 0, baseUnit: "کارتن", unitConversions: {}, stockByWarehouse: { [DEFAULT_WAREHOUSE_ID]: 0 } },
+      { id: "p-handle-bag", sku: "KP-NY-001", barcode: "", name: "نایلکس دسته‌دار", category: "نایلکس و خریطه", qty: 0, min: 0, cost: 0, price: 0, baseUnit: "کارتن", unitConversions: {}, stockByWarehouse: { [DEFAULT_WAREHOUSE_ID]: 0 } },
+      { id: "p-trash-bag", sku: "KP-ZB-001", barcode: "", name: "کیسه زباله", category: "کیسه زباله", qty: 0, min: 0, cost: 0, price: 0, baseUnit: "کارتن", unitConversions: {}, stockByWarehouse: { [DEFAULT_WAREHOUSE_ID]: 0 } },
+      { id: "p-table-cover", sku: "KP-SF-001", barcode: "", name: "سفره یکبار مصرف", category: "سفره یکبار مصرف", qty: 0, min: 0, cost: 0, price: 0, baseUnit: "کارتن", unitConversions: {}, stockByWarehouse: { [DEFAULT_WAREHOUSE_ID]: 0 } }
     ],
     parties: [
       { id: "customer-1", name: "فروشگاه بهار", kind: "customer", phone: "۰۷۰۰ ۱۲۳ ۴۵۶", opening: 0 },
@@ -134,7 +199,7 @@
       { id: "emp-2", code: "EMP-002", name: "مریم احمدی", phone: "۰۷۹۹ ۳۳۳ ۴۴۴", position: "حسابدار", hireDate: "2025-05-15", payType: "monthly", rate: 16000, status: "active" },
       { id: "emp-3", code: "EMP-003", name: "فرید کریمی", phone: "۰۷۸۸ ۵۵۵ ۶۶۶", position: "کارمند انبار", hireDate: "2025-08-01", payType: "daily", rate: 650, status: "active" }
     ],
-    invoices: [], payments: [], payrolls: [], salaryPayments: [], events: [], transfers: [],
+    invoices: [], payments: [], payrolls: [], salaryPayments: [], events: [], transfers: [], posHolds: [], warehouseTransfers: [],
     budgets: [], reconciliations: [], periodLocks: [],
     ledger: [], audit: []
   });
@@ -230,30 +295,35 @@
       const p = product(line.productId);
       if (!p) throw Error(`کالای «${line.name}» موجود نیست.`);
       if (invoiceDoc.type === "sale" && p.category === "خدمات") continue;
-      const item = groups.get(p.id) || { p, qty: 0, value: 0 };
-      item.qty += line.qty; item.value += line.qty * line.cost; groups.set(p.id, item);
+      const warehouseId = invoiceDoc.warehouseId || DEFAULT_WAREHOUSE_ID;
+      const key = `${p.id}:${warehouseId}`;
+      const item = groups.get(key) || { p, warehouseId, qty: 0, value: 0 };
+      const baseQty = Number(line.baseQty ?? line.qty);
+      item.qty += baseQty; item.value += baseQty * line.cost; groups.set(key, item);
     }
     if (direction < 0) {
-      for (const { p, qty } of groups.values()) {
+      for (const { p, warehouseId, qty } of groups.values()) {
         const change = invoiceDoc.type === "sale" ? qty : -qty;
-        if (p.qty + change < -0.001) throw Error(`برگشت فاکتور، موجودی ${p.name} را منفی می‌کند.`);
-        p.qty = Math.round((p.qty + change) * 100) / 100;
+        const next = productWarehouseQty(p, warehouseId) + change;
+        if (next < -0.00001) throw Error(`برگشت فاکتور، موجودی ${p.name} در ${warehouse(warehouseId)?.name || "گدام"} را منفی می‌کند.`);
+        setProductWarehouseQty(p, warehouseId, next);
         if (invoiceDoc.type === "purchase" && invoiceDoc.stockCostsBefore && invoiceDoc.stockCostsBefore[p.id] != null) p.cost = invoiceDoc.stockCostsBefore[p.id];
       }
       return;
     }
     if (invoiceDoc.type === "purchase") {
       invoiceDoc.stockCostsBefore = {};
-      for (const { p, qty, value } of groups.values()) {
-        invoiceDoc.stockCostsBefore[p.id] = p.cost;
+      for (const { p, warehouseId, qty, value } of groups.values()) {
+        if (invoiceDoc.stockCostsBefore[p.id] == null) invoiceDoc.stockCostsBefore[p.id] = p.cost;
         const nextQty = p.qty + qty;
         p.cost = nextQty ? (p.qty * p.cost + value) / nextQty : p.cost;
-        p.qty = Math.round(nextQty * 100) / 100;
+        setProductWarehouseQty(p, warehouseId, productWarehouseQty(p, warehouseId) + qty);
       }
     } else {
-      for (const { p, qty } of groups.values()) {
-        if (p.qty - qty < -0.001) throw Error(`موجودی ${p.name} برای فروش کافی نیست.`);
-        p.qty = Math.round((p.qty - qty) * 100) / 100;
+      for (const { p, warehouseId, qty } of groups.values()) {
+        const next = productWarehouseQty(p, warehouseId) - qty;
+        if (next < -0.00001) throw Error(`موجودی ${p.name} در ${warehouse(warehouseId)?.name || "گدام"} برای فروش کافی نیست.`);
+        setProductWarehouseQty(p, warehouseId, next);
       }
     }
   }
@@ -261,7 +331,7 @@
     const lines = [];
     if (i.type === "sale") {
       lines.push({ account: "حساب‌های دریافتنی", debit: i.total, credit: 0 }, { account: "درآمد فروش", debit: 0, credit: i.total });
-      const cogs = i.items.reduce((s, x) => s + (x.isService ? 0 : x.qty * x.cost), 0);
+      const cogs = i.items.reduce((s, x) => s + (x.isService ? 0 : Number(x.baseQty ?? x.qty) * x.cost), 0);
       if (cogs) lines.push({ account: "بهای تمام‌شده فروش", debit: cogs, credit: 0 }, { account: "موجودی کالا", debit: 0, credit: cogs });
     } else lines.push({ account: "موجودی کالا", debit: i.total, credit: 0 }, { account: "حساب‌های پرداختنی", debit: 0, credit: i.total });
     post({ id: "invoice-" + i.id, date: i.date, reference: i.number, description: i.type === "sale" ? "فاکتور فروش" : "فاکتور خرید", lines });
@@ -311,7 +381,7 @@
     bindForms($("#overlay"));
     const first = $("#overlay input:not([type=hidden]),#overlay select"); if (first) first.focus();
   }
-  function closeModal() { $("#overlay").innerHTML = ""; }
+  function closeModal() { if (posDraft) posDraft = false; $("#overlay").innerHTML = ""; }
   function bindForms(root) {
     root.querySelectorAll("form").forEach(form => {
       if (form.__sabzinehBound) return;
@@ -334,24 +404,30 @@
   }
   function lineRows(items = []) {
     const vals = items.length ? items : [{ productId: state.products[0]?.id, qty: 1, price: 0, discount: 0 }];
-    return vals.map(x => `<tr class="line"><td><select class="line-product" required>${state.products.map(p => `<option value="${p.id}" ${p.id === x.productId ? "selected" : ""}>${esc(p.name)} · ${fmt(p.qty)}</option>`).join("")}</select></td><td><input class="line-qty" type="number" step=".01" min=".01" value="${x.qty}" required></td><td><input class="line-price" type="number" step=".01" min="0" value="${x.price}" required></td><td><input class="line-discount" type="number" step=".01" min="0" value="${x.discount || 0}"></td><td class="line-sum">${money(x.qty * x.price - (x.discount || 0))}</td><td><button class="line-remove" type="button" data-action="remove-line">×</button></td></tr>`).join("");
+    return vals.map(x => {
+      const p = product(x.productId) || state.products[0], units = p ? productUnits(p) : ["عدد"];
+      const selectedUnit = units.includes(x.unit) ? x.unit : (p?.baseUnit || "عدد");
+      return `<tr class="line"><td><select class="line-product" required>${state.products.map(item => `<option value="${esc(item.id)}" ${item.id === x.productId ? "selected" : ""}>${esc(item.name)} · ${fmt(item.qty)} ${esc(item.baseUnit || "عدد")}</option>`).join("")}</select></td><td><input class="line-qty" type="number" step=".01" min=".01" value="${x.qty}" required></td><td><select class="line-unit" aria-label="واحد فروش">${units.map(unit => `<option value="${esc(unit)}" ${unit === selectedUnit ? "selected" : ""}>${esc(unit)}</option>`).join("")}</select></td><td><input class="line-price" type="number" step=".01" min="0" value="${x.price}" required></td><td><input class="line-discount" type="number" step=".01" min="0" value="${x.discount || 0}"></td><td class="line-sum">${money(x.qty * x.price - (x.discount || 0))}</td><td><button class="line-remove" type="button" data-action="remove-line">×</button></td></tr>`;
+    }).join("");
   }
-  function invoiceForm(type, id) {
+  function invoiceForm(type, id, draft = null) {
     const old = id ? invoice(id) : null;
     const parties = state.parties.filter(p => p.kind === (type === "sale" ? "customer" : "supplier"));
     if (!parties.length) { toast("ابتدا مشتری یا تأمین‌کننده ثبت کنید.", true); return; }
-    const rows = old ? old.items : [{ productId: state.products[0]?.id, qty: 1, price: 0 }];
+    const rows = old ? old.items : draft ? draft.items : [{ productId: state.products[0]?.id, qty: 1, price: state.products[0]?.price || 0 }];
     const number = old?.number || `${type === "sale" ? "ف" : "خ"}-${Date.now().toString().slice(-8)}`;
     const body = `<input type="hidden" name="id" value="${old?.id || ""}"><input type="hidden" name="type" value="${type}">
       <div class="form-grid">${field("number","شمارهٔ پیگیری",number)}${dateInput("date",old?.date || today)}
       ${select("partyId",type === "sale" ? "مشتری" : "فروشنده",parties.map(p => ({ value:p.id,label:p.name })),old?.partyId || parties[0].id)}
-      ${old ? "" : `<div class="field"><label>پرداخت هنگام ثبت (AFN)</label><input name="initialPaid" type="number" min="0" step=".01" value="0"></div>`}</div>
-      <div class="line-items"><table><thead><tr><th>کالا/خدمت</th><th>تعداد</th><th>قیمت واحد</th><th>تخفیف</th><th>جمع</th><th></th></tr></thead><tbody id="lines">${lineRows(rows)}</tbody></table></div>
+      ${select("warehouseId","گدام",state.warehouses.filter(x=>x.active!==false).map(w=>({value:w.id,label:w.name})),old?.warehouseId||draft?.warehouseId||DEFAULT_WAREHOUSE_ID)}
+      ${old ? "" : `<div class="field"><label>پرداخت هنگام ثبت (AFN)</label><input name="initialPaid" type="number" min="0" step=".01" value="${esc(draft?.initialPaid ?? 0)}"></div>`}
+      ${type === "sale" ? `<div class="field"><label>ماندهٔ نسیهٔ مجاز مشتری (AFN)</label><input value="${money(person(old?.partyId || parties[0].id)?.creditLimit || 0)} · صفر یعنی بدون محدودیت" readonly></div>` : ""}</div>
+      <div class="line-items"><table><thead><tr><th>کالا</th><th>تعداد</th><th>واحد</th><th>قیمت واحد</th><th>تخفیف</th><th>جمع</th><th></th></tr></thead><tbody id="lines">${lineRows(rows)}</tbody></table></div>
       <button class="btn small" type="button" data-action="add-line">＋ قلم</button>
       <div class="invoice-total"><span>مجموع فاکتور</span><strong id="grand-total">${money(old?.total || 0)}</strong></div>
       ${old ? "" : `<div class="field"><label>حساب پرداخت فوری</label><select name="accountId">${accountsOptions(state.accounts[0]?.id)}</select></div>`}
       <div class="field"><label>توضیحات</label><textarea name="note" rows="2">${esc(old?.note || "")}</textarea></div>
-      <div class="notice">تخفیف هر قلم از مقدار همان قلم بیشتر نباشد. فاکتور، موجودی و سند حسابداری را باهم ثبت می‌کند. «خدمت عمومی» بدون گردش انبار است.</div>`;
+      <div class="notice">واحدهای بسته‌بندی بر اساس ضریب تبدیل به واحد پایه ثبت انبار می‌شوند. فاکتور، موجودی و سند حسابداری را باهم ثبت می‌کند.</div>`;
     modal(old ? "ویرایش فاکتور" : `فاکتور ${type === "sale" ? "فروش" : "خرید"}`, formWrap("invoice-form", body, old ? "ذخیره" : "ثبت فاکتور"), true);
     calculateInvoice();
   }
@@ -363,8 +439,11 @@
       const price = amount(row.querySelector(".line-price").value, "قیمت", true);
       const discount = amount(row.querySelector(".line-discount").value || 0, "تخفیف", true);
       if (discount > qty * price) throw Error("تخفیف از مبلغ قلم بیشتر است.");
+      const unit = row.querySelector(".line-unit").value, factor = unitFactor(p, unit);
+      if (!Number.isFinite(factor) || factor <= 0) throw Error("ضریب تبدیل واحد معتبر نیست.");
       const service = p.category === "خدمات";
-      return { productId:p.id, name:p.name, qty, price, discount, isService:service, cost:service ? 0 : (form.elements.type.value === "sale" ? p.cost : Math.max(0, (qty * price - discount) / qty)) };
+      const baseQty = Math.round(qty * factor * 10000) / 10000;
+      return { productId:p.id, name:p.name, qty, unit, factor, baseQty, price, discount, isService:service, cost:service ? 0 : (form.elements.type.value === "sale" ? p.cost : Math.max(0, (qty * price - discount) / baseQty)) };
     });
     if (!items.length) throw Error("حداقل یک قلم لازم است.");
     return items;
@@ -391,15 +470,30 @@
       </div><div class="notice">شناسهٔ کارمند یکتا است؛ سوابق کارکنان مالی حذف نمی‌شوند. ظرفیت فهرست به ۱۰۰ نفر محدود نیست.</div>`;
     modal(old ? "ویرایش کارمند" : "ثبت کارمند", formWrap("employee-form", body, old ? "ذخیره" : "ثبت"));
   }
-  function productForm() {
-    const body = `<div class="form-grid">${field("sku","کد کالا",`K-${String(state.products.length+1).padStart(4,"0")}`)}
-      ${field("name","نام کالا")}${field("category","دسته‌بندی","عمومی")}
-      ${field("qty","موجودی افتتاحیه","0","number",true,'min="0" step=".01"')}
-      ${field("min","حد هشدار کمبود","0","number",true,'min="0" step=".01"')}
-      ${field("cost","بهای خرید هر واحد","0","number",true,'min="0" step=".01"')}
-      ${field("price","قیمت فروش هر واحد","0","number",true,'min="0" step=".01"')}</div>
-      <div class="notice">برای خدمات، دسته‌بندی «خدمات» و موجودی صفر انتخاب کنید.</div>`;
-    modal("افزودن کالا",formWrap("product-form",body,"ثبت کالا"));
+  function productForm(id) {
+    const old=id?product(id):null;
+    const locked=old?"readonly":"";
+    const body = `<input type="hidden" name="id" value="${esc(old?.id||"")}"><div class="form-grid">${field("sku","کد کالا",old?.sku||`KP-${String(state.products.length+1).padStart(4,"0")}`)}
+      ${field("barcode","بارکد (ورودی اسکنر)",old?.barcode||"","text",false)}${field("name","نام کالا",old?.name||"")}${field("category","دسته‌بندی",old?.category||"عمومی","text",true,locked)}
+      ${field("baseUnit","واحد پایهٔ انبار",old?.baseUnit||"کارتن","text",true,locked)}${field("unitConversions","تبدیل واحدها",Object.entries(old?.unitConversions||{}).map(([unit,factor])=>`${unit}=${factor}`).join(", "),"text",false,locked)}
+      ${field("qty","موجودی افتتاحیه",old?.qty??"0","number",true,`min="0" step=".01" ${locked}`)}
+      ${field("min","حد هشدار کمبود",old?.min??"0","number",true,'min="0" step=".01"')}
+      ${field("cost","بهای خرید هر واحد",old?.cost??"0","number",true,`min="0" step=".01" ${locked}`)}
+      ${field("price","قیمت فروش هر واحد",old?.price??"0","number",true,'min="0" step=".01"')}</div>
+      <div class="notice">${old?"تغییر مقدار افتتاحیه، واحد یا بهای خرید پس از ثبت کالا باید با اصلاح موجودی انجام شود؛ این مقادیر با حفظ سوابق مالی کنترل می‌شوند.":"واحد پایه مبنای موجودی و بهای خرید است. تبدیل‌های واقعی بسته‌بندی کارخانه را به‌شکل «بسته=10, کیلو=0.5» وارد کنید؛ عدد سمت راست مقدار واحد پایه است. از ثبت نسبت حدسی خودداری کنید."}</div>`;
+    modal(old?"ویرایش اطلاعات کالا":"افزودن کالا",formWrap("product-form",body,old?"ذخیره":"ثبت کالا"));
+  }
+  function parseUnitConversions(baseUnit, text) {
+    const conversions = {};
+    for (const entry of (text || "").split(/[,،]/).map(x => x.trim()).filter(Boolean)) {
+      const match = entry.match(/^([^=]+)=\s*(\d+(?:\.\d+)?)$/);
+      if (!match) throw Error("تبدیل واحد را مانند بسته=0.1 وارد کنید.");
+      const unit = match[1].trim(), factor = Number(match[2]);
+      if (!unit || unit === baseUnit || !Number.isFinite(factor) || factor <= 0 || conversions[unit] != null)
+        throw Error("واحد تکراری یا ضریب تبدیل نامعتبر است.");
+      conversions[unit] = factor;
+    }
+    return conversions;
   }
   function partyForm(id) {
     const old=id?person(id):null;
@@ -407,8 +501,9 @@
       ${field("name","نام طرف حساب",old?.name||"")}
       ${old?`<div class="field"><label>نوع</label><input value="${old.kind==="customer"?"مشتری":"تأمین‌کننده"}" disabled></div>`:select("kind","نوع",[{value:"customer",label:"مشتری / بدهکار"},{value:"supplier",label:"فروشنده / طلبکار"}])}
       ${field("phone","شماره تماس",old?.phone||"","text",false)}
+      ${field("creditLimit","سقف اعتبار مشتری (AFN)؛ صفر یعنی نامحدود",old?.creditLimit||0,"number",false,'min="0" step=".01"')}
       ${old?"":field("opening","مانده افتتاحیه (AFN)","0","number",true,'min="0" step=".01"')}
-      </div><div class="notice">ماندهٔ افتتاحیه نیز با قید دوطرفه در دفتر روزنامه ثبت می‌شود.</div>`;
+      </div><div class="notice">ماندهٔ افتتاحیه با قید دوطرفه ثبت می‌شود. سقف اعتبار برای مشتریان، ماندهٔ نسیهٔ مجاز را کنترل می‌کند.</div>`;
     modal(old?"ویرایش طرف‌حساب":"افزودن مشتری / تأمین‌کننده",formWrap("party-form",body,old?"ذخیره":"ثبت"));
   }
   function financeForm(type,id) {
@@ -548,11 +643,31 @@
     modal("بازگشایی دورهٔ مالی",formWrap("period-reopen-form",body,"ثبت دلیل و بازگشایی"));
   }
   function adjustmentForm() {
-    const body=`<div class="form-grid">${select("productId","کالا",state.products.map(p=>({value:p.id,label:`${p.name} · ${fmt(p.qty)} عدد`})),state.products[0]?.id)}
-      ${dateInput("date")}${field("change","تغییر تعداد؛ مثبت یا منفی","","number",true,'step=".01"')}
+    const body=`<div class="form-grid">${select("productId","کالا",state.products.map(p=>({value:p.id,label:`${p.name} · ${fmt(p.qty)} ${p.baseUnit||"عدد"}`})),state.products[0]?.id)}
+      ${select("warehouseId","گدام",state.warehouses.filter(x=>x.active!==false).map(w=>({value:w.id,label:w.name})),DEFAULT_WAREHOUSE_ID)}
+      ${dateInput("date")}${field("change","تغییر تعداد؛ مثبت یا منفی","","number",true,'step=".0001"')}
       ${field("cost","بهای هر واحد",product(state.products[0]?.id)?.cost||0,"number",true,'min="0" step=".01"')}</div>
       <div class="field"><label>علت</label><textarea name="note"></textarea></div>`;
     modal("اصلاح موجودی",formWrap("adjust-form",body,"ثبت اصلاح"));
+  }
+  function warehouseForm() {
+    const body=`${field("name","نام گدام")}<div class="notice">گدام جدید با موجودی صفر آغاز می‌شود. برای انتقال موجودی از ابزار «انتقال بین گدام‌ها» استفاده کنید.</div>`;
+    modal("افزودن گدام",formWrap("warehouse-form",body,"ثبت گدام"));
+  }
+  function warehouseTransferForm() {
+    const warehouses=state.warehouses.filter(x=>x.active!==false);
+    if(warehouses.length<2){toast("برای انتقال، دست‌کم دو گدام ثبت کنید.",true);return;}
+    const products=state.products.filter(p=>p.category!=="خدمات");
+    if(!products.length){toast("برای انتقال، ابتدا کالای انباری ثبت کنید.",true);return;}
+    const body=`<div class="form-grid">${dateInput("date")}
+      ${select("productId","کالا",products.map(p=>({value:p.id,label:`${p.name} · ${fmt(p.qty)} ${p.baseUnit||"عدد"}`})),products[0].id)}
+      ${select("fromId","گدام مبدأ",warehouses.map(w=>({value:w.id,label:w.name})),warehouses[0].id)}
+      ${select("toId","گدام مقصد",warehouses.map(w=>({value:w.id,label:w.name})),warehouses[1].id)}
+      ${field("quantity","تعداد انتقال","","number",true,'min=".0001" step=".0001"')}</div>
+      ${field("reference","شماره پالت / حواله","","text",false)}
+      <div class="field"><label>توضیحات</label><textarea name="note" rows="2"></textarea></div>
+      <div class="notice">انتقال داخلی مقدار کل موجودی را تغییر نمی‌دهد و سند درآمد/هزینه ایجاد نمی‌کند؛ حرکت و مسئولیت گدام در تاریخچه ثبت می‌شود.</div>`;
+    modal("انتقال موجودی بین گدام‌ها",formWrap("warehouse-transfer-form",body,"ثبت انتقال"));
   }
   function journalForm() {
     const row=()=>`<div class="journal-line form-grid"><div class="field"><label>حساب</label><input class="j-account" required></div><div class="field"><label>بدهکار</label><input class="j-debit" type="number" min="0" step=".01" value="0"></div><div class="field"><label>بستانکار</label><input class="j-credit" type="number" min="0" step=".01" value="0"></div></div>`;
@@ -596,28 +711,94 @@
       <div class="metrics">${metric("معاش پرداخت‌شده",money(state.salaryPayments.filter(x=>x.kind==="salary").reduce((s,x)=>s+x.amount,0)),"پرداخت‌های معاش","♙")}${metric("ماندهٔ معاش",money(state.employees.reduce((s,e)=>s+Math.max(0,employeeDue(e.id)),0)),"بدهی معاش به کارکنان","◷")}${metric("مساعده",money(state.salaryPayments.filter(x=>x.kind==="advance").reduce((s,x)=>s+x.amount,0)),"مساعدهٔ ثبت‌شده","⇢")}${metric("کارمندان فعال",fmt(state.employees.filter(e=>e.status==="active").length),"کارمندان شرکت","♧")}</div>
       <div class="panel" style="margin-bottom:15px"><div class="panel-head"><div><h2 class="panel-title">روند ماهانهٔ درآمد و هزینه</h2><div class="panel-sub">از فاکتورها و تراکنش‌های واقعی</div></div></div><div class="chart">${bars.map(x=>`<div class="chart-col"><div class="bar-pair"><div class="bar alt" title="${money(x.inc)}" style="height:${Math.max(x.inc?3:0,x.inc/max*100)}%"></div><div class="bar" title="${money(x.out)}" style="height:${Math.max(x.out?3:0,x.out/max*100)}%"></div></div><span class="chart-label">${x.label}</span></div>`).join("")}</div><div class="legend"><span><i class="dot dark"></i>درآمد / فروش</span><span><i class="dot"></i>هزینه / معاش</span></div></div>
       <div class="dashboard-grid"><div class="panel"><div class="panel-head"><div><h2 class="panel-title">دسترسی سریع</h2><div class="panel-sub">ثبت اسناد متصل به دفتر و موجودی</div></div></div><div class="shortcuts">
-      <button class="btn" data-action="new-income">＋ درآمد</button><button class="btn" data-action="new-expense">− هزینه</button><button class="btn" data-action="new-payroll">♙ معاش</button><button class="btn" data-action="new-salary-pay">⇄ پرداخت معاش</button><button class="btn" data-action="new-purchase">＋ خرید</button><button class="btn" data-action="new-sale">＋ فروش</button></div></div>
+      <button class="btn" data-view="pos">▣ صندوق فروش</button><button class="btn" data-action="new-income">＋ درآمد</button><button class="btn" data-action="new-expense">− هزینه</button><button class="btn" data-action="new-payroll">♙ معاش</button><button class="btn" data-action="new-salary-pay">⇄ پرداخت معاش</button><button class="btn" data-action="new-purchase">＋ خرید</button><button class="btn" data-action="new-sale">＋ فروش</button></div></div>
       <div class="panel"><div class="panel-head"><div><h2 class="panel-title">هشدار موجودی کم</h2><div class="panel-sub">${fmt(low.length)} کالا در حد سفارش یا کمتر</div></div></div>${low.length?low.map(p=>`<div class="quick-row"><span>${esc(p.name)}</span><strong class="negative">${fmt(p.qty)} / ${fmt(p.min)}</strong></div>`).join(""):empty("موجودی کافی است.")}</div></div>
       <div class="panel table-panel"><div class="table-toolbar"><div><h2 class="panel-title">آخرین فاکتورها</h2></div><button class="btn small" data-view="invoices">همه فاکتورها</button></div>${invoiceRows(recent)}</div>`;
   }
   function inventoryPage() {
-    const items=filtered(state.products,p=>`${p.sku} ${p.name} ${p.category}`);
+    const items=filtered(state.products,p=>`${p.sku} ${p.barcode||""} ${p.name} ${p.category} ${p.baseUnit||""}`);
     return pageHeading("کالا و انبار","مدیریت موجودی، ارزش انبار و هشدار کمبود",`<button class="btn" data-action="stock-adjust">↕ اصلاح موجودی</button><button class="btn" data-action="export-csv" data-kind="products">⇩ Excel/CSV</button><button class="btn primary" data-action="new-product">＋ کالای جدید</button>`)
       +`<div class="metrics">${metric("اقلام",fmt(state.products.length),"کدهای ثبت‌شده")}${metric("موجودی کل",fmt(state.products.reduce((s,p)=>s+p.qty,0)),"واحد")}${metric("ارزش انبار",money(stockValue()),"بر اساس بهای خرید")}${metric("هشدار سفارش",fmt(state.products.filter(p=>p.qty<=p.min).length),"کمتر یا برابر حداقل")}</div>
       <div class="panel table-panel"><div class="table-toolbar"><div><h2 class="panel-title">فهرست کالا</h2><div class="panel-sub">${fmt(items.length)} مورد</div></div></div>
-      ${table(["کد","نام کالا","دسته","موجودی فعلی","حداقل","بهای خرید","قیمت فروش","ارزش","وضعیت"],items.map(p=>`<tr><td>${esc(p.sku)}</td><td class="primary-cell">${esc(p.name)}</td><td>${esc(p.category)}</td><td>${fmt(p.qty)}</td><td>${fmt(p.min)}</td><td>${money(p.cost)}</td><td>${money(p.price)}</td><td>${money(p.qty*p.cost)}</td><td>${p.qty<=p.min?'<span class="badge red">کمبود</span>':'<span class="badge">موجود</span>'}</td></tr>`))}</div>`;
+      ${table(["کد / بارکد","نام کالا","دسته","موجودی فعلی","حداقل","بهای خرید / واحد پایه","قیمت فروش / واحد پایه","ارزش","وضعیت","عملیات"],items.map(p=>`<tr><td>${esc(p.sku)}<div class="sub-cell">${esc(p.barcode||"بدون بارکد")}</div></td><td class="primary-cell">${esc(p.name)}<div class="sub-cell">واحد پایه: ${esc(p.baseUnit||"عدد")} · ${fmt(productUnits(p).length)} واحد قابل‌فروش</div></td><td>${esc(p.category)}</td><td>${fmt(p.qty)} ${esc(p.baseUnit||"عدد")}</td><td>${fmt(p.min)}</td><td>${money(p.cost)}</td><td>${money(p.price)}</td><td>${money(p.qty*p.cost)}</td><td>${p.qty<=p.min?'<span class="badge red">کمبود</span>':'<span class="badge">موجود</span>'}</td><td><button class="btn small" data-action="edit-product" data-id="${esc(p.id)}">ویرایش</button></td></tr>`))}</div>`;
+  }
+  function warehousesPage() {
+    const active=state.warehouses.filter(w=>w.active!==false);
+    const transfers=[...(state.warehouseTransfers||[])].sort((a,b)=>b.date.localeCompare(a.date));
+    const sections=active.map(w=>{
+      const rows=state.products.filter(p=>productWarehouseQty(p,w.id)>0).map(p=>`<tr><td class="primary-cell">${esc(p.name)}<div class="sub-cell">${esc(p.sku)}</div></td><td>${fmt(productWarehouseQty(p,w.id))} ${esc(p.baseUnit||"عدد")}</td><td>${money(productWarehouseQty(p,w.id)*p.cost)}</td></tr>`);
+      const qty=state.products.reduce((sum,p)=>sum+productWarehouseQty(p,w.id),0);
+      const value=state.products.reduce((sum,p)=>sum+productWarehouseQty(p,w.id)*p.cost,0);
+      return `<div class="panel table-panel warehouse-panel"><div class="table-toolbar"><div><h2 class="panel-title">${esc(w.name)}</h2><div class="panel-sub">${fmt(qty)} واحد · ارزش ${money(value)}</div></div></div>${table(["کالا","موجودی","ارزش"],rows)}</div>`;
+    }).join("");
+    return pageHeading("گدام‌ها و گردش انبار","موجودی هر گدام مستقل است؛ خرید، فروش و اصلاح موجودی به گدام انتخاب‌شده وصل می‌شود.",`<button class="btn" data-action="warehouse-transfer">⇄ انتقال بین گدام‌ها</button><button class="btn primary" data-action="new-warehouse">＋ گدام جدید</button>`)
+      +`<div class="metrics">${metric("گدام‌های فعال",fmt(active.length),"موجودی جداگانه")}${metric("موجودی کل",fmt(state.products.reduce((sum,p)=>sum+p.qty,0)),"واحد پایه")}${metric("ارزش انبار",money(stockValue()),"از بهای تمام‌شده")}${metric("انتقال‌ها",fmt(transfers.length),"سوابق ثبت‌شده")}</div>
+      <div class="warehouse-grid">${sections||empty("گدامی ثبت نشده است.")}</div>
+      <div class="panel table-panel" style="margin-top:15px"><div class="table-toolbar"><h2 class="panel-title">تاریخچهٔ انتقال‌ها</h2><button class="btn small" data-action="export-csv" data-kind="warehouse-transfers">CSV</button></div>
+      ${table(["تاریخ","کالا","تعداد","از گدام","به گدام","مرجع / پالت","توضیحات"],transfers.map(t=>`<tr><td>${dateText(t.date)}</td><td>${esc(product(t.productId)?.name||"کالای حذف‌شده")}</td><td>${fmt(t.quantity)} ${esc(product(t.productId)?.baseUnit||"")}</td><td>${esc(warehouse(t.fromId)?.name||"—")}</td><td>${esc(warehouse(t.toId)?.name||"—")}</td><td>${esc(t.reference||"—")}</td><td>${esc(t.note||"—")}</td></tr>`))}</div>`;
+  }
+  function catalogPage() {
+    const items=filtered(state.products,p=>`${p.sku} ${p.barcode||""} ${p.name} ${p.category} ${p.baseUnit||""}`);
+    return pageHeading("کاتالوگ کالا","فهرست فروش، واحد پایه، بارکد و موجودی زنده؛ اطلاعات از انبار و فاکتور تغذیه می‌شود.",`<button class="btn" data-action="print">⎙ چاپ بروشور</button><button class="btn primary" data-action="new-product">＋ کالای جدید</button>`)
+      +`<div class="catalog-grid">${items.map(p=>`<article class="catalog-card"><div class="catalog-art" aria-hidden="true">▤</div><div class="catalog-info"><div class="catalog-category">${esc(p.category)}</div><h2>${esc(p.name)}</h2><div class="catalog-meta">${esc(p.sku)}${p.barcode?` · ${esc(p.barcode)}`:""} · ${esc(p.baseUnit||"عدد")}</div><div class="catalog-price">${money(p.price)} <small>برای هر ${esc(p.baseUnit||"عدد")}</small></div><div class="catalog-stock ${p.qty<=p.min?"negative":"positive"}">موجودی: ${fmt(p.qty)} ${esc(p.baseUnit||"عدد")}</div><div class="shortcuts"><button class="btn small" data-action="edit-product" data-id="${esc(p.id)}">مشخصات</button><button class="btn small primary" data-action="catalog-add-pos" data-id="${esc(p.id)}" ${p.qty<=0?"disabled":""}>افزودن به صندوق</button></div></div></article>`).join("")||empty("کالایی ثبت نشده است.")}</div>`;
+  }
+  function posPage() {
+    const products=filtered(state.products,p=>`${p.sku} ${p.barcode||""} ${p.name} ${p.category}`).filter(p=>p.category!=="خدمات");
+    const rows=posCart.map(item=>{
+      const p=product(item.productId);if(!p)return "";
+      return `<tr><td class="primary-cell">${esc(p.name)}<div class="sub-cell">${esc(p.sku)} · ${money(p.price)} / ${esc(p.baseUnit||"عدد")}</div></td><td><input class="pos-qty" data-id="${esc(p.id)}" type="number" min=".01" step=".01" value="${esc(item.qty)}" aria-label="تعداد"></td><td>${esc(p.baseUnit||"عدد")}</td><td>${money(p.price*item.qty)}</td><td><button class="btn small danger" data-action="pos-remove" data-id="${esc(p.id)}">حذف</button></td></tr>`;
+    });
+    const total=posCart.reduce((sum,item)=>sum+item.qty*(product(item.productId)?.price||0),0);
+    const held=state.posHolds||[];
+    return pageHeading("صندوق فروش · POS","فروش سریع متصل به موجودی، مشتری، سقف اعتبار و سند حسابداری",`<button class="btn" data-action="pos-hold">⏸ تعلیق سبد</button><button class="btn primary" data-action="pos-checkout" ${posCart.length?"":"disabled"}>ثبت فروش · ${money(total)}</button>`)
+      +`<div class="metrics">${metric("اقلام سبد",fmt(posCart.length),"تعداد نوع کالا")}${metric("جمع سبد",money(total),"افغانی")}${metric("مشتریان اعتباری",fmt(state.parties.filter(p=>p.kind==="customer"&&p.creditLimit>0).length),"دارای سقف نسیه")}${metric("سبدهای معلق",fmt(held.length),"قابل ادامه پس از بستن صفحه")}</div>
+      <div class="pos-layout"><div class="panel"><div class="table-toolbar"><div><h2 class="panel-title">کالاهای آمادهٔ فروش</h2><div class="panel-sub">بارکد را اسکن کنید یا کالا را انتخاب کنید؛ F2 برای تمرکز اسکنر</div></div><div class="field pos-warehouse"><label for="pos-warehouse">گدام فروش</label><select id="pos-warehouse">${warehouseOptions(posWarehouseId)}</select></div></div>
+      <form id="pos-barcode-form" class="pos-scan"><input id="pos-barcode" name="barcode" autocomplete="off" placeholder="بارکد یا کد کالا را اسکن کنید و Enter بزنید" aria-label="اسکن بارکد"><button class="btn" type="submit">افزودن</button></form>
+      <div class="pos-products">${products.map(p=>{const qty=productWarehouseQty(p,posWarehouseId);return `<button class="pos-product" data-action="pos-add" data-id="${esc(p.id)}" ${qty<=0?"disabled":""}><strong>${esc(p.name)}</strong><span>${esc(p.sku)} ${p.barcode?`· ${esc(p.barcode)}`:""}</span><b>${money(p.price)} / ${esc(p.baseUnit||"عدد")}</b><small class="${qty<=p.min?"negative":"positive"}">موجودی این گدام: ${fmt(qty)} ${esc(p.baseUnit||"عدد")}</small></button>`;}).join("")||empty("کالایی پیدا نشد.")}</div></div>
+      <div class="panel pos-cart"><div class="panel-head"><div><h2 class="panel-title">سبد فروش</h2><div class="panel-sub">برای بسته یا واحد دیگر، فروش را در فرم فاکتور ویرایش کنید.</div></div><button class="btn small" data-action="pos-clear" ${posCart.length?"":"disabled"}>پاک‌کردن سبد</button></div>
+      ${table(["کالا","تعداد","واحد پایه","جمع",""],rows)}<div class="pos-total"><span>مجموع قابل پرداخت</span><strong>${money(total)}</strong></div>
+      <button class="btn primary pos-checkout" data-action="pos-checkout" ${posCart.length?"":"disabled"}>صدور فاکتور و تسویه</button></div></div>
+      ${held.length?`<div class="panel table-panel pos-held"><div class="table-toolbar"><h2 class="panel-title">سبدهای معلق</h2></div>${table(["شماره","تاریخ","اقلام","مجموع","عملیات"],held.map(h=>`<tr><td>${esc(h.reference)}</td><td>${dateText(h.date)}</td><td>${fmt(h.items.length)}</td><td>${money(h.items.reduce((s,x)=>s+x.qty*(product(x.productId)?.price||0),0))}</td><td><button class="btn small" data-action="pos-resume" data-id="${esc(h.id)}">ادامه</button> <button class="btn small danger" data-action="pos-delete-hold" data-id="${esc(h.id)}">حذف</button></td></tr>`))}</div>`:""}`;
+  }
+  function addPosProduct(p) {
+    if (!p || p.category === "خدمات") throw Error("کالای قابل فروش معتبر انتخاب کنید.");
+    const available=productWarehouseQty(p,posWarehouseId),item=posCart.find(x=>x.productId===p.id);
+    if (available <= 0) throw Error(`موجودی ${p.name} در گدام انتخاب‌شده صفر است.`);
+    if ((item?.qty||0)+1>available) throw Error(`موجودی ${p.name} در گدام انتخاب‌شده کافی نیست.`);
+    if(item)item.qty=Math.round((item.qty+1)*100)/100;
+    else posCart.push({productId:p.id,qty:1});
+  }
+  function updatePosCart() {
+    const total=posCart.reduce((sum,item)=>sum+item.qty*(product(item.productId)?.price||0),0);
+    const totalEl=$(".pos-total strong"),heading=$("#content .page-heading .actions button[data-action='pos-checkout']");
+    if(totalEl)totalEl.textContent=money(total);
+    document.querySelectorAll("[data-action='pos-checkout']").forEach(button=>{
+      button.disabled=!posCart.length;
+      if(button.classList.contains("primary"))button.textContent=`ثبت فروش · ${money(total)}`;
+      else button.textContent="صدور فاکتور و تسویه";
+    });
+    if(heading)heading.textContent=`ثبت فروش · ${money(total)}`;
   }
   function partyBalance(p) {
     const sales=state.invoices.filter(i=>i.partyId===p.id&&i.type==="sale").reduce((s,i)=>s+invoiceDue(i),0);
     const purchases=state.invoices.filter(i=>i.partyId===p.id&&i.type==="purchase").reduce((s,i)=>s+invoiceDue(i),0);
     return p.opening + sales - purchases;
   }
+  function assertSalesCredit(partyId,total,paid,old) {
+    const customer=person(partyId);
+    if(customer?.kind!=="customer")throw Error("برای فاکتور فروش، مشتری معتبر انتخاب کنید.");
+    const limit=Number(customer.creditLimit)||0;
+    if(limit<=0)return;
+    const replacing=old&&old.type==="sale"&&old.partyId===customer.id?invoiceDue(old):0;
+    const projected=partyBalance(customer)-replacing+total-paid;
+    if(projected>limit+.009)throw Error(`ثبت نسیه از سقف اعتبار مشتری بیشتر می‌شود. سقف: ${money(limit)}؛ ماندهٔ فعلی: ${money(partyBalance(customer))}.`);
+  }
   function partyPage() {
     const rows=filtered(state.parties,p=>`${p.name} ${p.phone} ${p.kind}`);
     return pageHeading("مشتریان و تأمین‌کنندگان","ماندهٔ حساب، صورت‌حساب و گردش معاملات",`<button class="btn primary" data-action="new-party">＋ طرف حساب</button>`)
       +`<div class="metrics">${metric("مشتریان",fmt(state.parties.filter(x=>x.kind==="customer").length))}${metric("تأمین‌کنندگان",fmt(state.parties.filter(x=>x.kind==="supplier").length))}${metric("مطالبات",money(totalReceivables()))}${metric("بدهی فروشندگان",money(totalPayables()))}</div>
       <div class="panel table-panel"><div class="table-toolbar"><h2 class="panel-title">دفتر طرف‌حساب‌ها</h2><select id="party-kind"><option value="all" ${filter.partyKind==="all"?"selected":""}>همه</option><option value="customer" ${filter.partyKind==="customer"?"selected":""}>مشتری</option><option value="supplier" ${filter.partyKind==="supplier"?"selected":""}>تأمین‌کننده</option></select></div>
-      ${table(["نام","نوع","تماس","فاکتورها","مانده","گردش"],rows.filter(p=>filter.partyKind==="all"||p.kind===filter.partyKind).map(p=>`<tr><td class="primary-cell">${esc(p.name)}</td><td>${p.kind==="customer"?"مشتری":"تأمین‌کننده"}</td><td>${esc(p.phone||"—")}</td><td>${fmt(state.invoices.filter(i=>i.partyId===p.id).length)}</td><td>${money(Math.abs(partyBalance(p)))} ${partyBalance(p)>0?"بدهکار":partyBalance(p)<0?"بستانکار":""}</td><td><button class="btn small" data-action="party-detail" data-id="${p.id}">صورت‌حساب</button></td></tr>`))}</div>`;
+      ${table(["نام","نوع","تماس","فاکتورها","مانده","سقف اعتبار","گردش"],rows.filter(p=>filter.partyKind==="all"||p.kind===filter.partyKind).map(p=>`<tr><td class="primary-cell">${esc(p.name)}</td><td>${p.kind==="customer"?"مشتری":"تأمین‌کننده"}</td><td>${esc(p.phone||"—")}</td><td>${fmt(state.invoices.filter(i=>i.partyId===p.id).length)}</td><td>${money(Math.abs(partyBalance(p)))} ${partyBalance(p)>0?"بدهکار":partyBalance(p)<0?"بستانکار":""}</td><td>${p.kind==="customer"&&p.creditLimit>0?`${money(p.creditLimit)} · ${fmt(Math.min(100,partyBalance(p)/p.creditLimit*100))}٪`:"نامحدود"}</td><td><button class="btn small" data-action="party-detail" data-id="${p.id}">صورت‌حساب</button></td></tr>`))}</div>`;
   }
   function invoicePage() {
     let rows=filtered(state.invoices,i=>`${i.number} ${person(i.partyId)?.name||""} ${i.type} ${i.date}`);
@@ -744,7 +925,7 @@
   function detailInvoice(id) {
     const i=invoice(id);if(!i)return;
     const body=`<div class="modal-body"><div class="form-grid"><div>شماره: <b>${esc(i.number)}</b></div><div>تاریخ: ${dateText(i.date)}</div><div>طرف حساب: ${esc(person(i.partyId)?.name||"—")}</div><div>نوع: ${i.type==="sale"?"فروش":"خرید"}</div></div>
-      ${table(["قلم","تعداد","قیمت واحد","تخفیف","جمع"],i.items.map(x=>`<tr><td>${esc(x.name)}</td><td>${fmt(x.qty)}</td><td>${money(x.price)}</td><td>${money(x.discount)}</td><td>${money(x.qty*x.price-x.discount)}</td></tr>`))}
+      ${table(["قلم","تعداد","واحد","قیمت واحد","تخفیف","جمع"],i.items.map(x=>`<tr><td>${esc(x.name)}</td><td>${fmt(x.qty)}</td><td>${esc(x.unit||product(x.productId)?.baseUnit||"عدد")}</td><td>${money(x.price)}</td><td>${money(x.discount)}</td><td>${money(x.qty*x.price-x.discount)}</td></tr>`))}
       <div class="invoice-total">کل ${money(i.total)} · پرداخت‌شده ${money(invoicePaid(i.id))} · مانده ${money(invoiceDue(i))}</div><p>${esc(i.note||"")}</p>
       <div class="shortcuts"><button class="btn" data-action="edit-invoice" data-id="${i.id}">ویرایش</button><button class="btn" data-action="print-invoice" data-id="${i.id}">چاپ / PDF</button><button class="btn danger" data-action="delete-invoice" data-id="${i.id}">حذف</button></div></div>`;
     modal("جزئیات فاکتور",body,true);
@@ -776,8 +957,8 @@
       <style>body{font:14px Tahoma;padding:36px;color:#183d32}table{width:100%;border-collapse:collapse;margin:24px 0}td,th{border:1px solid #ddd;padding:10px;text-align:right}.sum{text-align:left;font-weight:bold}</style>
       <h1>${esc(state.company)}</h1><h2>فاکتور ${i.type==="sale"?"فروش":"خرید"} · ${esc(i.number)}</h2>
       <p>تاریخ: ${dateText(i.date)} · طرف حساب: ${esc(person(i.partyId)?.name||"—")}</p>
-      <table><thead><tr><th>کالا/خدمت</th><th>تعداد</th><th>قیمت</th><th>تخفیف</th><th>جمع</th></tr></thead><tbody>
-      ${i.items.map(x=>`<tr><td>${esc(x.name)}</td><td>${fmt(x.qty)}</td><td>${money(x.price)}</td><td>${money(x.discount)}</td><td>${money(x.qty*x.price-x.discount)}</td></tr>`).join("")}</tbody></table>
+      <table><thead><tr><th>کالا/خدمت</th><th>تعداد</th><th>واحد</th><th>قیمت</th><th>تخفیف</th><th>جمع</th></tr></thead><tbody>
+      ${i.items.map(x=>`<tr><td>${esc(x.name)}</td><td>${fmt(x.qty)}</td><td>${esc(x.unit||product(x.productId)?.baseUnit||"عدد")}</td><td>${money(x.price)}</td><td>${money(x.discount)}</td><td>${money(x.qty*x.price-x.discount)}</td></tr>`).join("")}</tbody></table>
       <p class="sum">کل ${money(i.total)} · پرداخت‌شده ${money(invoicePaid(i.id))} · مانده ${money(invoiceDue(i))}</p><p>${esc(i.note||"")}</p><script>window.onload=()=>window.print()<\/script></html>`);
     w.document.close();
   }
@@ -814,17 +995,27 @@
     a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),1200);
   }
   function exportBackup() {
-    download(`sabzineh-backup-${today}.json`,JSON.stringify({app:"SabzinehBooks",version:1,exportedAt:new Date().toISOString(),data:state},null,2),"application/json;charset=utf-8");
+    download(`qodrat-plast-backup-${today}.json`,JSON.stringify({app:APP_NAME,version:1,exportedAt:new Date().toISOString(),data:state},null,2),"application/json;charset=utf-8");
   }
   function exportCsv(kind) {
     let rows=[];
-    if(kind==="products")rows=[["کد","نام","دسته","موجودی","حداقل","بهای خرید","قیمت فروش"],...state.products.map(p=>[p.sku,p.name,p.category,p.qty,p.min,p.cost,p.price])];
+    if(kind==="products")rows=[["کد","نام","دسته","موجودی","حداقل","بهای خرید","قیمت فروش","بارکد","واحد پایه","تبدیل واحدها"],...state.products.map(p=>[p.sku,p.name,p.category,p.qty,p.min,p.cost,p.price,p.barcode||"",p.baseUnit||"عدد",Object.entries(p.unitConversions||{}).map(([unit,factor])=>`${unit}=${factor}`).join(", ")])];
     else if(kind==="employees")rows=[["کد","نام","تماس","سمت","تاریخ استخدام","نوع معاش","نرخ","مانده"],...state.employees.map(e=>[e.code,e.name,e.phone,e.position,dateText(e.hireDate),e.payType,e.rate,employeeDue(e.id)])];
     else if(kind==="invoices")rows=[["شماره","نوع","تاریخ","طرف حساب","مبلغ","پرداخت","مانده"],...state.invoices.map(i=>[i.number,i.type,dateText(i.date),person(i.partyId)?.name,i.total,invoicePaid(i.id),invoiceDue(i)])];
     else if(kind==="payroll")rows=[["کارمند","شروع","پایان","کارکرد","پایه","اضافه‌کاری","پاداش","کسورات","خالص","پرداخت","مانده"],...state.payrolls.map(p=>[employee(p.employeeId)?.name,dateText(p.startDate),dateText(p.endDate),p.units,p.base,p.overtime,p.bonus,p.deductions,payrollNet(p),state.salaryPayments.filter(x=>x.employeeId===p.employeeId).reduce((s,x)=>s+x.amount,0),employeeDue(p.employeeId)])];
-    else if(kind==="cashbook")rows=[["تاریخ","شرح","نوع","حساب","مبلغ"],...state.events.map(x=>[dateText(x.date),x.title,x.type,accName(x.accountId),x.amount]),...state.payments.map(x=>[dateText(x.date),x.type==="receipt"?"دریافت":"پرداخت",x.type,accName(x.accountId),x.amount]),...state.salaryPayments.map(x=>[dateText(x.date),x.kind,employee(x.employeeId)?.name,accName(x.accountId),x.amount])];
+    else if(kind==="cashbook")rows=[["تاریخ","شرح","نوع","حساب","مبلغ"],...state.events.map(x=>[dateText(x.date),x.title,x.type,accName(x.accountId),x.amount]),...state.payments.map(x=>[dateText(x.date),x.type==="receipt"?"دریافت":"پرداخت",x.type,accName(x.accountId),x.amount]),...state.salaryPayments.map(x=>[dateText(x.date),x.kind,employee(x.employeeId)?.name,accName(x.accountId),x.amount]),...state.transfers.map(x=>[dateText(x.date),`انتقال ${accName(x.fromId)} ← ${accName(x.toId)}`,"انتقال",`${accName(x.fromId)} / ${accName(x.toId)}`,x.amount])];
+    else if(kind==="warehouse-transfers")rows=[["تاریخ","کالا","تعداد","واحد","گدام مبدأ","گدام مقصد","مرجع","توضیحات"],...(state.warehouseTransfers||[]).map(x=>[dateText(x.date),product(x.productId)?.name||"",x.quantity,product(x.productId)?.baseUnit||"",warehouse(x.fromId)?.name||"",warehouse(x.toId)?.name||"",x.reference||"",x.note||""])];
+    else if(kind==="report"){
+      const docs=state.invoices.filter(i=>dayInRange(i.date)&&(filter.reportType==="all"||i.type===filter.reportType)&&(filter.reportParty==="all"||i.partyId===filter.reportParty)&&(!filter.amountMin||i.total>=Number(filter.amountMin))&&(!filter.amountMax||i.total<=Number(filter.amountMax)));
+      const events=state.events.filter(x=>dayInRange(x.date)),payroll=state.payrolls.filter(x=>dayInRange(x.endDate)&&(filter.employee==="all"||x.employeeId===filter.employee));
+      const sales=docs.filter(x=>x.type==="sale").reduce((sum,x)=>sum+x.total,0),purchases=docs.filter(x=>x.type==="purchase").reduce((sum,x)=>sum+x.total,0);
+      const cogs=docs.filter(x=>x.type==="sale").reduce((sum,x)=>sum+x.items.reduce((inner,item)=>inner+(item.isService?0:Number(item.baseQty??item.qty)*item.cost),0),0);
+      const income=events.filter(x=>x.type==="income").reduce((sum,x)=>sum+x.amount,0),expense=events.filter(x=>x.type==="expense").reduce((sum,x)=>sum+x.amount,0);
+      const wages=payroll.reduce((sum,x)=>sum+x.base+x.overtime+x.bonus,0);
+      rows=[["شاخص","مقدار AFN"],["فروش",sales],["بهای تمام‌شده فروش",cogs],["سایر درآمد",income],["خرید",purchases],["هزینه",expense],["معاش ناخالص",wages],["سود/زیان خالص",sales-cogs+income-expense-wages],["صندوق",cashTotal()],["بانک",bankTotal()],["مطالبات",totalReceivables()],["بدهی فروشندگان",totalPayables()],["ارزش انبار",stockValue()]];
+    }
     else rows=[["تاریخ","سند","شرح","حساب","بدهکار","بستانکار"],...state.ledger.flatMap(d=>d.lines.map(x=>[dateText(d.date),d.reference,d.description,x.account,x.debit,x.credit]))];
-    download(`sabzineh-${kind}-${today}.csv`,"\uFEFF"+rows.map(r=>r.map(csvEscape).join(",")).join("\r\n"),"text/csv;charset=utf-8");
+    download(`qodrat-plast-${kind}-${today}.csv`,"\uFEFF"+rows.map(r=>r.map(csvEscape).join(",")).join("\r\n"),"text/csv;charset=utf-8");
   }
   function assertUnique(ref, exceptId) {
     if (!ref) return;
@@ -832,7 +1023,8 @@
     const duplicate=state.invoices.some(x=>x.number.toLocaleLowerCase("fa")===key&&x.id!==exceptId)
       ||state.events.some(x=>x.receipt&&x.receipt.toLocaleLowerCase("fa")===key&&x.id!==exceptId)
       ||state.payments.some(x=>x.receiptNo&&x.receiptNo.toLocaleLowerCase("fa")===key)
-      ||state.salaryPayments.some(x=>x.receipt&&x.receipt.toLocaleLowerCase("fa")===key);
+      ||state.salaryPayments.some(x=>x.receipt&&x.receipt.toLocaleLowerCase("fa")===key)
+      ||(state.warehouseTransfers||[]).some(x=>x.reference&&x.reference.toLocaleLowerCase("fa")===key);
     if(duplicate)throw Error("شمارهٔ سند / رسید تکراری است.");
   }
   function itemTotal(items){return Math.round(items.reduce((s,x)=>s+x.qty*x.price-x.discount,0)*100)/100}
@@ -844,6 +1036,13 @@
   async function submitForm(form) {
     const formType=form.getAttribute("id");
     const v=Object.fromEntries(new FormData(form).entries());
+    if(formType==="pos-barcode-form"){
+      const code=faDigits(v.barcode||"").trim().toLocaleLowerCase("fa");
+      if(!code)throw Error("بارکد یا کد کالا را اسکن کنید.");
+      const p=state.products.find(item=>[item.sku,item.barcode].some(value=>value&&faDigits(value).trim().toLocaleLowerCase("fa")===code));
+      if(!p)throw Error("کالایی با این بارکد یا کد پیدا نشد.");
+      addPosProduct(p);form.reset();render();$("#pos-barcode")?.focus();return;
+    }
     if(formType==="budget-form"){
       if(!/^\d{4}-\d{2}$/.test(v.month)||Number(v.month.slice(5))<1||Number(v.month.slice(5))>12)throw Error("ماه مالی معتبر انتخاب کنید.");
       const old=v.id?state.budgets.find(x=>x.id===v.id):null;
@@ -907,16 +1106,58 @@
       if(ok)closeModal();return;
     }
     if(formType==="product-form"){
-      if(state.products.some(p=>p.sku.toLowerCase()===v.sku.trim().toLowerCase()))throw Error("کد کالا تکراری است.");
-      const p={id:uid(),sku:v.sku.trim(),name:v.name.trim(),category:v.category.trim()||"عمومی",qty:amount(v.qty,"موجودی",true),min:amount(v.min,"حداقل",true),cost:amount(v.cost,"بهای خرید",true),price:amount(v.price,"قیمت فروش",true)};
-      const ok=await commit(()=>{state.products.push(p);if(p.qty*p.cost)post({id:"stock-opening-"+p.id,date:today,reference:p.sku,description:"موجودی افتتاحیهٔ کالا",lines:[{account:"موجودی کالا",debit:p.qty*p.cost,credit:0},{account:"سرمایهٔ افتتاحیه",debit:0,credit:p.qty*p.cost}]});log("ثبت","کالا",p.id,null,p)},"کالا ثبت شد.");
+      const old=v.id?product(v.id):null;
+      if(!v.sku.trim()||!v.name.trim())throw Error("کد و نام کالا الزامی است.");
+      if(state.products.some(p=>p.sku.toLowerCase()===v.sku.trim().toLowerCase()&&p.id!==old?.id))throw Error("کد کالا تکراری است.");
+      const baseUnit=v.baseUnit.trim();
+      if(!baseUnit)throw Error("واحد پایهٔ کالا الزامی است.");
+      if(state.products.some(p=>v.barcode.trim()&&p.barcode&&p.barcode.toLowerCase()===v.barcode.trim().toLowerCase()&&p.id!==old?.id))throw Error("بارکد قبلاً برای کالای دیگری ثبت شده است.");
+      const p={id:old?.id||uid(),sku:v.sku.trim(),barcode:v.barcode.trim(),name:v.name.trim(),category:v.category.trim()||"عمومی",qty:amount(v.qty,"موجودی",true),min:amount(v.min,"حداقل",true),cost:amount(v.cost,"بهای خرید",true),price:amount(v.price,"قیمت فروش",true),baseUnit,unitConversions:parseUnitConversions(baseUnit,v.unitConversions)};
+      const ok=await commit(()=>{
+        if(old){
+          if(p.qty!==old.qty||p.cost!==old.cost||p.baseUnit!==old.baseUnit||JSON.stringify(p.unitConversions)!==JSON.stringify(old.unitConversions)||p.category!==old.category)
+            throw Error("موجودی، بهای خرید، دسته‌بندی و واحدهای تعریف‌شده قفل‌اند؛ برای تغییر موجودی از اصلاح موجودی یا فاکتور خرید استفاده کنید.");
+          const before=clone(old);Object.assign(old,{sku:p.sku,barcode:p.barcode,name:p.name,min:p.min,price:p.price});log("ویرایش","کالا",old.id,before,old);
+        }else{
+          p.stockByWarehouse={[DEFAULT_WAREHOUSE_ID]:p.qty};
+          state.products.push(p);
+          if(p.qty*p.cost)post({id:"stock-opening-"+p.id,date:today,reference:p.sku,description:"موجودی افتتاحیهٔ کالا",lines:[{account:"موجودی کالا",debit:p.qty*p.cost,credit:0},{account:"سرمایهٔ افتتاحیه",debit:0,credit:p.qty*p.cost}]});
+          log("ثبت","کالا",p.id,null,p);
+        }
+      },old?"مشخصات کالا ذخیره شد.":"کالا ثبت شد.");
+      if(ok)closeModal();return;
+    }
+    if(formType==="warehouse-form"){
+      const name=v.name.trim();
+      if(!name)throw Error("نام گدام الزامی است.");
+      if(state.warehouses.some(w=>w.name.trim().toLocaleLowerCase("fa")===name.toLocaleLowerCase("fa")))throw Error("نام این گدام قبلاً ثبت شده است.");
+      const item={id:uid(),name,active:true};
+      const ok=await commit(()=>{state.warehouses.push(item);log("ثبت","گدام",item.id,null,item)},"گدام جدید ثبت شد.");
+      if(ok)closeModal();return;
+    }
+    if(formType==="warehouse-transfer-form"){
+      const p=product(v.productId),from=warehouse(v.fromId),to=warehouse(v.toId),quantity=quantityAmount(v.quantity,"تعداد انتقال");
+      if(!p||p.category==="خدمات"||!from||!to||from.id===to.id)throw Error("کالا و دو گدام متفاوت و معتبر انتخاب کنید.");
+      if(productWarehouseQty(p,from.id)+.000001<quantity)throw Error(`موجودی ${p.name} در ${from.name} کافی نیست.`);
+      const date=parseDate(v.date),reference=v.reference.trim();
+      assertUnique(reference);
+      const transfer={id:uid(),date,productId:p.id,fromId:from.id,toId:to.id,quantity,reference,note:v.note.trim()};
+      const ok=await commit(()=>{
+        assertPeriodOpen(date);
+        const before=clone(p);
+        setProductWarehouseQty(p,from.id,productWarehouseQty(p,from.id)-quantity);
+        setProductWarehouseQty(p,to.id,productWarehouseQty(p,to.id)+quantity);
+        state.warehouseTransfers.push(transfer);
+        log("انتقال داخلی","موجودی کالا",p.id,before,{product:clone(p),transfer});
+      },"انتقال بین گدام‌ها ثبت شد.");
       if(ok)closeModal();return;
     }
     if(formType==="party-form"){
       const old=v.id?person(v.id):null;
-      if(old){const ok=await commit(()=>{const before=clone(old);old.name=v.name.trim();old.phone=v.phone.trim();log("ویرایش","طرف‌حساب",old.id,before,old)},"مشخصات طرف‌حساب ویرایش شد.");if(ok)closeModal();return;}
+      const creditLimit=amount(v.creditLimit||0,"سقف اعتبار",true);
+      if(old){const ok=await commit(()=>{const before=clone(old);old.name=v.name.trim();old.phone=v.phone.trim();old.creditLimit=creditLimit;log("ویرایش","طرف‌حساب",old.id,before,old)},"مشخصات طرف‌حساب ویرایش شد.");if(ok)closeModal();return;}
       const opening=amount(v.opening,"ماندهٔ افتتاحیه",true)*(v.kind==="customer"?1:-1);
-      const p={id:uid(),name:v.name.trim(),kind:v.kind,phone:v.phone.trim(),opening};
+      const p={id:uid(),name:v.name.trim(),kind:v.kind,phone:v.phone.trim(),opening,creditLimit:v.kind==="customer"?creditLimit:0};
       const ok=await commit(()=>{state.parties.push(p);if(opening){const n=Math.abs(opening);post({id:"party-opening-"+p.id,date:today,reference:p.id,description:"ماندهٔ افتتاحیهٔ طرف‌حساب",lines:opening>0?[{account:"حساب‌های دریافتنی",debit:n,credit:0},{account:"سرمایهٔ افتتاحیه",debit:0,credit:n}]:[{account:"سرمایهٔ افتتاحیه",debit:n,credit:0},{account:"حساب‌های پرداختنی",debit:0,credit:n}]});}log("ثبت","طرف‌حساب",p.id,null,p)},"طرف‌حساب ثبت شد.");
       if(ok)closeModal();return;
     }
@@ -928,8 +1169,11 @@
       if(total<=0)throw Error("جمع فاکتور باید از صفر بیشتر باشد.");
       const initial=old?invoicePaid(old.id):amount(v.initialPaid||0,"پرداخت اولیه",true);
       if(initial>total+.009)throw Error("پرداخت بیشتر از مبلغ فاکتور است.");
+      const selectedWarehouse=warehouse(v.warehouseId||DEFAULT_WAREHOUSE_ID);
+      if(!selectedWarehouse||selectedWarehouse.active===false)throw Error("گدام فعال و معتبر برای فاکتور انتخاب کنید.");
+      if(v.type==="sale")assertSalesCredit(v.partyId,total,initial,old);
       if(!old&&v.type==="purchase"&&initial>ledgerBalance(accName(v.accountId)))throw Error("موجودی حساب برای پرداخت خرید کافی نیست.");
-      const doc={id:old?.id||uid(),number:v.number.trim(),type:v.type,date:parseDate(v.date),partyId:v.partyId,items,total,paid:initial,note:v.note.trim()};
+      const doc={id:old?.id||uid(),number:v.number.trim(),type:v.type,date:parseDate(v.date),partyId:v.partyId,warehouseId:v.warehouseId||DEFAULT_WAREHOUSE_ID,items,total,paid:initial,note:v.note.trim()};
       const ok=await commit(()=>{
         if(old){
           const before=clone(old);
@@ -945,7 +1189,7 @@
           }
         }
       },"فاکتور و سند حسابداری ذخیره شد.");
-      if(ok)closeModal();return;
+      if(ok){if(posDraft){lastPosInvoiceId=doc.id;posCart=[];posDraft=false;page="pos";render();}closeModal();}return;
     }
     if(formType==="payment-form"){
       const inv=invoice(v.invoiceId);if(!inv)throw Error("فاکتور انتخاب‌شده وجود ندارد.");
@@ -996,13 +1240,16 @@
       if(ok)closeModal();return;
     }
     if(formType==="adjust-form"){
-      const p=product(v.productId),change=Number(faDigits(v.change)),unit=amount(v.cost,"بهای واحد",true);
+      const p=product(v.productId),change=Number(faDigits(v.change)),warehouseId=v.warehouseId||DEFAULT_WAREHOUSE_ID,unit=change>0?amount(v.cost,"بهای واحد",true):(p?.cost||0);
       if(!p||!Number.isFinite(change)||Math.abs(change)<.00001)throw Error("کالا و تغییر موجودی لازم است.");
-      if(p.qty+change<0)throw Error("موجودی نمی‌تواند منفی شود.");
-      const value=Math.abs(change)*unit,d=uid();
-      const ok=await commit(()=>{const before=clone(p);p.qty=Math.round((p.qty+change)*100)/100;
-        if(change>0){const prev=p.qty-change;p.cost=p.qty?(prev*p.cost+change*unit)/p.qty:p.cost;post({id:"adjust-"+d,date:parseDate(v.date),reference:d,description:v.note||"افزایش موجودی",lines:[{account:"موجودی کالا",debit:value,credit:0},{account:"سود/اصلاح انبار",debit:0,credit:value}]});}
-        else post({id:"adjust-"+d,date:parseDate(v.date),reference:d,description:v.note||"کسری موجودی",lines:[{account:"زیان کسری انبار",debit:value,credit:0},{account:"موجودی کالا",debit:0,credit:value}]});
+      if(!warehouse(warehouseId)||productWarehouseQty(p,warehouseId)+change<-.00001)throw Error("موجودی گدام انتخاب‌شده برای اصلاح کافی نیست.");
+      const value=Math.abs(change)*unit,d=uid(),date=parseDate(v.date);
+      const ok=await commit(()=>{assertPeriodOpen(date);const before=clone(p),oldQty=p.qty;
+        setProductWarehouseQty(p,warehouseId,productWarehouseQty(p,warehouseId)+change);
+        if(change>0&&p.qty)p.cost=(oldQty*p.cost+change*unit)/p.qty;
+        if(value>.009)post(change>0
+          ?{id:"adjust-"+d,date,reference:d,description:v.note||"افزایش موجودی",lines:[{account:"موجودی کالا",debit:value,credit:0},{account:"سود/اصلاح انبار",debit:0,credit:value}]}
+          :{id:"adjust-"+d,date,reference:d,description:v.note||"کسری موجودی",lines:[{account:"زیان کسری انبار",debit:value,credit:0},{account:"موجودی کالا",debit:0,credit:value}]});
         log("اصلاح موجودی","کالا",p.id,before,p);
       },"موجودی انبار اصلاح شد.");
       if(ok)closeModal();return;
@@ -1115,7 +1362,7 @@
     if(file.name.toLowerCase().endsWith(".csv")){
       const rows=parseCSV(text.replace(/^\uFEFF/,"")).slice(1).filter(r=>r.some(x=>x.trim()));
       if(!rows.length)throw Error("فایل CSV خالی است.");
-      if(!confirm(`${fmt(rows.length)} ردیف کالا وارد یا به‌روزرسانی شود؟ ستون‌ها: کد، نام، دسته، موجودی، حداقل، بهای خرید، قیمت فروش.`))return;
+      if(!confirm(`${fmt(rows.length)} ردیف کالا وارد یا به‌روزرسانی شود؟ ستون‌های اضافی پشتیبانی‌شده: بارکد، واحد پایه و تبدیل واحد.`))return;
       const ok=await commit(()=>{
         const seen=new Set();
         rows.forEach(r=>{
@@ -1125,15 +1372,21 @@
           seen.add(sku.toLowerCase());
           const qty=amount(r[3],"موجودی",true),min=amount(r[4],"حداقل",true),cost=amount(r[5],"بهای خرید",true),price=amount(r[6],"قیمت فروش",true);
           const old=state.products.find(p=>p.sku.toLowerCase()===sku.toLowerCase());
+          const barcode=(r[7]||old?.barcode||"").trim(),baseUnit=(r[8]||old?.baseUnit||"عدد").trim();
+          const unitConversions=r[9]?parseUnitConversions(baseUnit,r[9]):old?.unitConversions||{};
+          if(barcode&&state.products.some(p=>p.barcode?.toLowerCase()===barcode.toLowerCase()&&p.id!==old?.id))throw Error(`بارکد «${barcode}» برای کالای دیگری ثبت شده است.`);
           if(old){
+            if(baseUnit!==(old.baseUnit||"عدد")||JSON.stringify(unitConversions)!==JSON.stringify(old.unitConversions||{})||(r[2]||"عمومی")!==old.category)
+              throw Error(`واحد پایه، تبدیل واحد و دسته‌بندی کالای «${sku}» دارای سابقه‌اند و از CSV قابل تغییر نیستند.`);
             const before=clone(old),oldValue=old.qty*old.cost,newValue=qty*cost,delta=newValue-oldValue;
             if(Math.abs(delta)>.009){
               if(delta>0)post({id:"csv-stock-"+uid(),date:today,reference:sku,description:"اصلاح ارزش موجودی از CSV",lines:[{account:"موجودی کالا",debit:delta,credit:0},{account:"سرمایهٔ افتتاحیه",debit:0,credit:delta}]});
               else post({id:"csv-stock-"+uid(),date:today,reference:sku,description:"کاهش ارزش موجودی از CSV",lines:[{account:"زیان اصلاح موجودی",debit:-delta,credit:0},{account:"موجودی کالا",debit:0,credit:-delta}]});
             }
-            Object.assign(old,{name,category:r[2]||"عمومی",qty,min,cost,price});log("ورود CSV/ویرایش","کالا",old.id,before,old);
+            setProductTotalQty(old,qty);
+            Object.assign(old,{name,category:r[2]||"عمومی",qty,min,cost,price,barcode,baseUnit,unitConversions});log("ورود CSV/ویرایش","کالا",old.id,before,old);
           }else{
-            const p={id:uid(),sku,name,category:r[2]||"عمومی",qty,min,cost,price};state.products.push(p);
+            const p={id:uid(),sku,name,category:r[2]||"عمومی",qty,min,cost,price,barcode,baseUnit,unitConversions,stockByWarehouse:{[DEFAULT_WAREHOUSE_ID]:qty}};state.products.push(p);
             if(qty*cost)post({id:"csv-stock-"+p.id,date:today,reference:sku,description:"موجودی افتتاحیه از CSV",lines:[{account:"موجودی کالا",debit:qty*cost,credit:0},{account:"سرمایهٔ افتتاحیه",debit:0,credit:qty*cost}]});
             log("ورود CSV/ثبت","کالا",p.id,null,p);
           }
@@ -1142,12 +1395,15 @@
       return ok;
     }
     const backup=JSON.parse(text);
-    if(backup.app!=="SabzinehBooks"||!backup.data||!Array.isArray(backup.data.ledger)||!Array.isArray(backup.data.products)||!Array.isArray(backup.data.invoices))throw Error("فایل پشتیبان این برنامه نیست یا ناقص است.");
+    if(![APP_NAME,"SabzinehBooks"].includes(backup.app)||!backup.data||!Array.isArray(backup.data.ledger)||!Array.isArray(backup.data.products)||!Array.isArray(backup.data.invoices))throw Error("فایل پشتیبان این برنامه نیست یا ناقص است.");
     if(!confirm("بازیابی اطلاعات، همهٔ داده‌های فعلی را جایگزین می‌کند. ابتدا نسخهٔ فعلی را پشتیبان بگیرید. ادامه؟"))return;
     const previous=state;
     try{
       state=backup.data;
-      for(const key of ["accounts","parties","employees","payments","payrolls","salaryPayments","events","transfers","audit","budgets","reconciliations","periodLocks"])if(!Array.isArray(state[key]))state[key]=[];
+      for(const key of ["accounts","parties","employees","payments","payrolls","salaryPayments","events","transfers","audit","budgets","reconciliations","periodLocks","posHolds","warehouseTransfers"])if(!Array.isArray(state[key]))state[key]=[];
+      for(const p of state.products){if(!p.baseUnit)p.baseUnit="عدد";if(!p.unitConversions||typeof p.unitConversions!=="object")p.unitConversions={};if(typeof p.barcode!=="string")p.barcode="";}
+      normalizeWarehouseState();
+      for(const p of state.parties)if(!Number.isFinite(Number(p.creditLimit)))p.creditLimit=0;
       state.settings=state.settings||{calendar:"jalali"};state.security=state.security||{salt:"",hash:""};
       verifyLedger();log("بازیابی","پشتیبان",uid(),null,{exportedAt:backup.exportedAt});
       await saveState();locked=!!state.security.hash;render();toast("پشتیبان بازیابی شد.");
@@ -1164,7 +1420,7 @@
     $("#navigation").innerHTML=nav.map(([key,icon,label])=>`<button class="nav-item ${page===key?"active":""}" data-view="${key}"><span class="nav-icon">${icon}</span>${label}</button>`).join("");
     const current=nav.find(x=>x[0]===page);
     $("#crumb").textContent=current?current[2]:"داشبورد";
-    const pages={dashboard,inventory:inventoryPage,parties:partyPage,invoices:invoicePage,employees:employeePage,payroll:payrollPage,cashbook:cashbookPage,ledger:ledgerPage,reports:reportPage,advanced:advancedPage,settings:settingsPage};
+    const pages={dashboard,inventory:inventoryPage,pos:posPage,warehouses:warehousesPage,catalog:catalogPage,parties:partyPage,invoices:invoicePage,employees:employeePage,payroll:payrollPage,cashbook:cashbookPage,ledger:ledgerPage,reports:reportPage,advanced:advancedPage,settings:settingsPage};
     $("#content").innerHTML=pages[page]();
     bindForms($("#content"));
     $("#globalSearch").value=search;
@@ -1173,6 +1429,42 @@
   function handleAction(action,button) {
     const id=button.dataset.id;
     if(action==="close"){closeModal();return;}
+    if(action==="new-warehouse"){warehouseForm();return;}
+    if(action==="warehouse-transfer"){warehouseTransferForm();return;}
+    if(action==="edit-product"){productForm(id);return;}
+    if(action==="catalog-add-pos"){
+      const p=product(id);
+      if(!p)return;
+      addPosProduct(p);page="pos";search="";render();return;
+    }
+    if(action==="pos-add"){addPosProduct(product(id));render();$("#pos-barcode")?.focus();return;}
+    if(action==="pos-remove"){posCart=posCart.filter(x=>x.productId!==id);render();return;}
+    if(action==="pos-clear"){posCart=[];render();return;}
+    if(action==="pos-checkout"){
+      if(!posCart.length){toast("سبد فروش خالی است.",true);return;}
+      if(!state.parties.some(p=>p.kind==="customer")){toast("ابتدا مشتری ثبت کنید تا فاکتور فروش صادر شود.",true);return;}
+      const items=posCart.map(item=>({productId:item.productId,qty:item.qty,unit:product(item.productId)?.baseUnit||"عدد",price:product(item.productId)?.price||0,discount:0}));
+      const initialPaid=items.reduce((sum,item)=>sum+item.qty*item.price,0);
+      posDraft=true;invoiceForm("sale",null,{items,initialPaid,warehouseId:posWarehouseId});return;
+    }
+    if(action==="pos-hold"){
+      if(!posCart.length){toast("سبد خالی است؛ چیزی برای تعلیق وجود ندارد.",true);return;}
+      const hold={id:uid(),reference:`معلق-${Date.now().toString().slice(-6)}`,date:today,warehouseId:posWarehouseId,items:clone(posCart)};
+      commit(()=>{state.posHolds.push(hold);log("تعلیق","سبد فروش",hold.id,null,hold)},"سبد فروش تعلیق و ذخیره شد.").then(ok=>{if(ok){posCart=[];render();}});
+      return;
+    }
+    if(action==="pos-resume"){
+      const hold=(state.posHolds||[]).find(x=>x.id===id);if(!hold)return;
+      if(posCart.length){toast("ابتدا سبد فعلی را ثبت، تعلیق یا پاک کنید.",true);return;}
+      posCart=clone(hold.items);posWarehouseId=hold.warehouseId||DEFAULT_WAREHOUSE_ID;
+      commit(()=>{state.posHolds=state.posHolds.filter(x=>x.id!==id);log("ادامه","سبد فروش",id,hold,null)},"سبد فروش بازیابی شد.").then(ok=>{if(!ok)posCart=[];});
+      return;
+    }
+    if(action==="pos-delete-hold"){
+      const hold=(state.posHolds||[]).find(x=>x.id===id);if(!hold)return;
+      if(!confirm("سبد معلق حذف شود؟"))return;
+      commit(()=>{state.posHolds=state.posHolds.filter(x=>x.id!==id);log("حذف","سبد فروش",id,hold,null)},"سبد معلق حذف شد.");return;
+    }
     if(action==="new-product"){productForm();return;}
     if(action==="new-party"){partyForm();return;}
     if(action==="new-employee"){employeeForm();return;}
@@ -1195,6 +1487,7 @@
     if(action==="delete-event"){deleteEvent(id);return;}
     if(action==="new-payroll"){payrollForm();return;}
     if(action==="salary-pay"){salaryPayForm();return;}
+    if(action==="new-salary-pay"){salaryPayForm();return;}
     if(action==="new-payment"){paymentForm();return;}
     if(action==="stock-adjust"){adjustmentForm();return;}
     if(action==="new-account"){accountForm();return;}
@@ -1220,7 +1513,7 @@
     if(action==="print"){window.print();return;}
     if(action==="add-line"){
       const p=state.products[0],tbody=$("#lines");if(!p||!tbody)return;
-      const temp=document.createElement("tbody");temp.innerHTML=lineRows([{productId:p.id,qty:1,price:$("#invoice-form").elements.type.value==="sale"?p.price:p.cost}]);
+      const temp=document.createElement("tbody");temp.innerHTML=lineRows([{productId:p.id,qty:1,unit:p.baseUnit||"عدد",price:$("#invoice-form").elements.type.value==="sale"?p.price:p.cost}]);
       tbody.appendChild(temp.firstElementChild);calculateInvoice();return;
     }
     if(action==="remove-line"){
@@ -1261,6 +1554,13 @@
       const t=event.target;
       if(t.id==="globalSearch"){search=t.value;const pos=t.selectionStart;render();const i=$("#globalSearch");i.focus();i.setSelectionRange(pos,pos);}
       if(t.closest("#invoice-form"))calculateInvoice();
+      if(t.classList.contains("pos-qty")){
+        const item=posCart.find(x=>x.productId===t.dataset.id),qty=Number(faDigits(t.value));
+        if(item&&Number.isFinite(qty)&&qty>0){
+          if(qty>productWarehouseQty(product(item.productId),posWarehouseId)){toast("تعداد از موجودی گدام انتخاب‌شده بیشتر است.",true);t.value=item.qty;return;}
+          item.qty=Math.round(qty*100)/100;updatePosCart();
+        }
+      }
       if(t.closest("#payroll-form"))updatePayrollPreview();
       if(t.closest("#journal-form"))updateJournalDiff();
     });
@@ -1273,6 +1573,7 @@
       if(t.id==="filter-to"||t.id==="to-date"){filter.to=t.value;render();}
       if(t.id==="party-kind"){filter.partyKind=t.value;render();}
       if(t.id==="employee-status"){filter.employee=t.value;render();}
+      if(t.id==="pos-warehouse"){posWarehouseId=t.value;render();}
       if(t.id==="report-type"){filter.reportType=t.value;render();}
       if(t.id==="report-employee"){filter.employee=t.value;render();}
       if(t.id==="amount-min"){filter.amountMin=t.value;render();}
@@ -1281,7 +1582,14 @@
       if(t.closest("#reconciliation-form")&&(t.name==="accountId"||t.name==="asOf"))updateReconciliationForm();
       if(t.classList.contains("line-product")){
         const p=product(t.value),form=$("#invoice-form");if(!p||!form)return;
-        t.closest("tr").querySelector(".line-price").value=form.elements.type.value==="sale"?p.price:p.cost;calculateInvoice();
+        const row=t.closest("tr"),units=productUnits(p);
+        row.querySelector(".line-unit").innerHTML=units.map(unit=>`<option value="${esc(unit)}">${esc(unit)}</option>`).join("");
+        const factor=unitFactor(p,units[0]);
+        row.querySelector(".line-price").value=(form.elements.type.value==="sale"?p.price:p.cost)*factor;calculateInvoice();
+      }
+      if(t.classList.contains("line-unit")){
+        const p=product(t.closest("tr").querySelector(".line-product").value),form=$("#invoice-form");
+        if(p&&form){const factor=unitFactor(p,t.value);t.closest("tr").querySelector(".line-price").value=(form.elements.type.value==="sale"?p.price:p.cost)*factor;calculateInvoice();}
       }
       if(t.name==="employeeId"&&t.closest("#payroll-form")){
         const e=employee(t.value),f=$("#payroll-form");
@@ -1292,6 +1600,15 @@
       }
     });
     document.addEventListener("keydown",event=>{if(event.key==="Escape"&&!locked)closeModal();});
+    document.addEventListener("keydown",event=>{
+      if(event.key==="F2"&&!locked&&page==="pos"){event.preventDefault();$("#pos-barcode")?.focus();}
+      if(event.key==="F4"&&!locked){
+        const printButton=$("#overlay [data-action='print-invoice']");
+        if(printButton){event.preventDefault();printButton.click();return;}
+        if(lastPosInvoiceId){event.preventDefault();printInvoice(lastPosInvoiceId);return;}
+        if(page==="pos"){event.preventDefault();toast("پس از ثبت فروش، فاکتور آمادهٔ چاپ با F4 خواهد بود.",true);}
+      }
+    });
   }
   async function selfTests() {
     const original=state,results=[];
@@ -1321,9 +1638,44 @@
       state.periodLocks.push({month:today.slice(0,7),status:"locked"});
       rejected=false;try{post({id:"test-locked-period",date:today,lines:[{account:"A",debit:1,credit:0},{account:"B",debit:0,credit:1}]});}catch(_){rejected=true;}
       check("closed periods reject new journal entries",rejected);
+      state.periodLocks=[];
       const start=new Intl.DateTimeFormat("en-US-u-ca-persian",{year:"numeric",month:"2-digit",day:"2-digit"}).formatToParts(new Date(today+"T12:00:00"));
       const j=Object.fromEntries(start.map(x=>[x.type,x.value]));
       check("Jalali date round-trip",parseDate(`${j.year}/${j.month}/${j.day}`)===today);
+      state.warehouses.push({id:"test-warehouse",name:"گدام آزمایشی",active:true});
+      const split=product("p-freezer-50");setProductWarehouseQty(split,DEFAULT_WAREHOUSE_ID,3);setProductWarehouseQty(split,"test-warehouse",2);
+      const totalBeforeTransfer=split.qty;
+      setProductWarehouseQty(split,DEFAULT_WAREHOUSE_ID,productWarehouseQty(split)-1);
+      setProductWarehouseQty(split,"test-warehouse",productWarehouseQty(split,"test-warehouse")+1);
+      check("warehouse transfer conserves total inventory",split.qty===totalBeforeTransfer&&productWarehouseQty(split)===2&&productWarehouseQty(split,"test-warehouse")===3);
+      const warehouseSale={id:"warehouse-sale-test",type:"sale",warehouseId:"test-warehouse",items:[{productId:split.id,name:split.name,qty:1,baseQty:1,cost:split.cost,isService:false}]};
+      productChange(warehouseSale,1);
+      check("invoice stock movement affects only its selected warehouse",productWarehouseQty(split,"test-warehouse")===2&&productWarehouseQty(split)===2&&split.qty===4);
+      let warehouseStockRejected=false;
+      try{productChange({...warehouseSale,items:[{...warehouseSale.items[0],qty:3,baseQty:3}]},1);}catch(_){warehouseStockRejected=true;}
+      check("warehouse sales reject insufficient location stock",warehouseStockRejected&&productWarehouseQty(split,"test-warehouse")===2&&split.qty===4);
+      const legacy={id:"legacy-stock-test",sku:"LEGACY",name:"موجودی قدیمی",qty:7,cost:2};
+      state.products.push(legacy);normalizeWarehouseState();
+      check("legacy products migrate to the main warehouse without quantity loss",productWarehouseQty(legacy)===7&&legacy.qty===7);
+      state.products=state.products.filter(p=>p.id!=="legacy-stock-test");
+      const pack=product("p-freezer-100");
+      pack.qty=10;pack.stockByWarehouse={[DEFAULT_WAREHOUSE_ID]:10};pack.cost=100;
+      pack.barcode="TEST-100";pack.unitConversions=parseUnitConversions(pack.baseUnit,"بسته=0.1");
+      const purchaseLine={productId:pack.id,qty:2,unit:"بسته",factor:.1,baseQty:.2,price:40,discount:0,cost:200};
+      productChange({type:"purchase",items:[purchaseLine]},1);
+      check(`packaging conversion updates stock in base units (${pack.qty}, ${pack.cost})`,Math.abs(pack.qty-10.2)<.0001&&Math.abs(pack.cost-101.9608)<.001);
+      const saleLine={...purchaseLine,price:50,cost:pack.cost};
+      const saleDoc={id:"test-unit-sale",type:"sale",date:today,number:"unit-test",total:100,items:[saleLine]};
+      productChange(saleDoc,1);invoiceJournal(saleDoc);
+      const cogsLine=state.ledger.find(x=>x.id==="invoice-test-unit-sale").lines.find(x=>x.account==="بهای تمام‌شده فروش");
+      check("sales journal posts cost using converted base quantity",Math.abs(pack.qty-10)<.0001&&Math.abs(cogsLine.debit-20.3922)<.001);
+      const customer=person("customer-1");customer.creditLimit=100;
+      state.invoices.push({id:"credit-test",partyId:customer.id,type:"sale",total:90});
+      let creditRejected=false;try{assertSalesCredit(customer.id,20,0,null);}catch(_){creditRejected=true;}
+      check("customer credit ceiling blocks sales beyond limit",creditRejected);
+      assertSalesCredit(customer.id,10,0,null);
+      check("customer credit ceiling permits sales within limit",true);
+      check("barcode and packaging master data is present",!!pack.sku&&!!pack.barcode&&Array.isArray(productUnits(pack))&&unitFactor(pack,"بسته")===.1);
       const persisted=await readState();
       check("IndexedDB persisted application state",!!persisted&&Array.isArray(persisted.ledger));
       window.__SABZINEH_TESTS__={passed:results.length,tests:results};
@@ -1336,10 +1688,34 @@
       const saved=await readState();
       if(saved)state=saved;
       else {state=seed();bootstrap();await saveState();}
-      for(const key of ["accounts","products","parties","employees","invoices","payments","payrolls","salaryPayments","events","transfers","ledger","audit","budgets","reconciliations","periodLocks"])if(!Array.isArray(state[key]))state[key]=[];
+      for(const key of ["accounts","products","parties","employees","invoices","payments","payrolls","salaryPayments","events","transfers","ledger","audit","budgets","reconciliations","periodLocks","posHolds","warehouseTransfers"])if(!Array.isArray(state[key]))state[key]=[];
+      for(const p of state.products){
+        if(!p.baseUnit){p.baseUnit="عدد";p.unitConversions={};}
+        if(!p.unitConversions||typeof p.unitConversions!=="object"||Array.isArray(p.unitConversions))p.unitConversions={};
+        if(typeof p.barcode!=="string")p.barcode="";
+      }
+      normalizeWarehouseState();
+      for(const p of state.parties)if(!Number.isFinite(Number(p.creditLimit)))p.creditLimit=0;
       state.settings=state.settings||{calendar:"jalali"};state.security=state.security||{salt:"",hash:""};
+      if(state.company==="سبزینه تجارت"){state.company="قدرت پلاست";await saveState();}
       if(!state.company)state.company="شرکت";
+      const sampleIds=["p-rice","p-oil","p-tea","p-service"];
+      const untouchedSample=state.products.length===sampleIds.length&&sampleIds.every(id=>state.products.some(p=>p.id===id))
+        &&state.products.find(p=>p.id==="p-rice")?.qty===48&&state.products.find(p=>p.id==="p-oil")?.qty===23
+        &&state.products.find(p=>p.id==="p-tea")?.qty===8&&state.invoices.length===0&&state.payments.length===0
+        &&state.events.length===0&&state.payrolls.length===0&&state.salaryPayments.length===0
+        &&state.ledger.length===1&&state.ledger[0].id==="opening";
+      if(untouchedSample){
+        state.products=seed().products;
+        const opening=state.ledger[0],lines=state.accounts.filter(a=>a.opening>0).map(a=>({account:a.name,debit:a.opening,credit:0}));
+        const capital=lines.reduce((sum,line)=>sum+line.debit,0);
+        if(capital)lines.push({account:"سرمایهٔ افتتاحیه",debit:0,credit:capital});
+        opening.lines=lines;opening.description="ماندهٔ افتتاحیهٔ صندوق و بانک؛ ورود موجودی کالا با ثبت فاکتور خرید انجام شود.";
+        log("راه‌اندازی کاتالوگ","کالا","plastic-catalog",null,{products:state.products.length});
+        await saveState();
+      }
       verifyLedger();
+      await saveState();
       setup();render();
       const marker=document.createElement("div");marker.id="self-test-result";marker.hidden=true;document.body.appendChild(marker);
       await selfTests();
