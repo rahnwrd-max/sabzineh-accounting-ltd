@@ -954,7 +954,7 @@
     const w=window.open("","_blank","width=800,height=700");
     if(!w){toast("مرورگر پنجرهٔ چاپ را مسدود کرد.",true);return;}
     w.document.write(`<!doctype html><html lang="fa" dir="rtl"><meta charset="utf-8"><title>${esc(i.number)}</title>
-      <style>body{font:14px "B Royal","B Roya","Vazirmatn","Segoe UI",Tahoma,sans-serif;line-height:1.7;padding:36px;color:#183d32}table{width:100%;border-collapse:collapse;margin:24px 0}td,th{border:1px solid #ddd;padding:10px;text-align:right}</style>
+      <style>body{font:14px "B Royal","B Roya","Vazirmatn","Segoe UI",Tahoma,sans-serif;line-height:1.7;padding:36px;color:#183d32}h1,h2{font-family:"B Titr","B Titr Bold","B Royal","B Roya","Vazirmatn","Segoe UI",Tahoma,sans-serif}table{width:100%;border-collapse:collapse;margin:24px 0}td,th{border:1px solid #ddd;padding:10px;text-align:right}</style>
       <h1>${esc(state.company)}</h1><h2>فاکتور ${i.type==="sale"?"فروش":"خرید"} · ${esc(i.number)}</h2>
       <p>تاریخ: ${dateText(i.date)} · طرف حساب: ${esc(person(i.partyId)?.name||"—")}</p>
       <table><thead><tr><th>کالا/خدمت</th><th>تعداد</th><th>واحد</th><th>قیمت</th><th>تخفیف</th><th>جمع</th></tr></thead><tbody>
@@ -966,7 +966,7 @@
     const p=person(id);if(!p)return;
     const w=window.open("","_blank");if(!w){toast("مرورگر پنجرهٔ چاپ را مسدود کرد.",true);return;}
     const items=state.invoices.filter(i=>i.partyId===id);
-    w.document.write(`<!doctype html><html lang="fa" dir="rtl"><meta charset="utf-8"><title>صورت‌حساب</title><style>body{font:14px Tahoma;padding:36px}table{width:100%;border-collapse:collapse}td,th{border:1px solid #ddd;padding:9px;text-align:right}</style><h1>${esc(state.company)}</h1><h2>صورت‌حساب ${esc(p.name)}</h2><table><thead><tr><th>تاریخ</th><th>شماره</th><th>نوع</th><th>مبلغ</th><th>پرداخت</th><th>مانده</th></tr></thead><tbody>${items.map(i=>`<tr><td>${dateText(i.date)}</td><td>${esc(i.number)}</td><td>${i.type==="sale"?"فروش":"خرید"}</td><td>${money(i.total)}</td><td>${money(invoicePaid(i.id))}</td><td>${money(invoiceDue(i))}</td></tr>`).join("")}</tbody></table><h3>مانده: ${money(Math.abs(partyBalance(p)))}</h3><script>window.onload=()=>window.print()<\/script></html>`);
+    w.document.write(`<!doctype html><html lang="fa" dir="rtl"><meta charset="utf-8"><title>صورت‌حساب</title><style>body{font:14px "B Royal","B Roya","Vazirmatn","Segoe UI",Tahoma,sans-serif;padding:36px}h1,h2{font-family:"B Titr","B Titr Bold","B Royal","B Roya","Vazirmatn","Segoe UI",Tahoma,sans-serif}table{width:100%;border-collapse:collapse}td,th{border:1px solid #ddd;padding:9px;text-align:right}</style><h1>${esc(state.company)}</h1><h2>صورت‌حساب ${esc(p.name)}</h2><table><thead><tr><th>تاریخ</th><th>شماره</th><th>نوع</th><th>مبلغ</th><th>پرداخت</th><th>مانده</th></tr></thead><tbody>${items.map(i=>`<tr><td>${dateText(i.date)}</td><td>${esc(i.number)}</td><td>${i.type==="sale"?"فروش":"خرید"}</td><td>${money(i.total)}</td><td>${money(invoicePaid(i.id))}</td><td>${money(invoiceDue(i))}</td></tr>`).join("")}</tbody></table><h3>مانده: ${money(Math.abs(partyBalance(p)))}</h3><script>window.onload=()=>window.print()<\/script></html>`);
     w.document.close();
   }
   function capitalLoanForm(kind) {
