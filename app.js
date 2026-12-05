@@ -954,7 +954,7 @@
     const w=window.open("","_blank","width=800,height=700");
     if(!w){toast("مرورگر پنجرهٔ چاپ را مسدود کرد.",true);return;}
     w.document.write(`<!doctype html><html lang="fa" dir="rtl"><meta charset="utf-8"><title>${esc(i.number)}</title>
-      <style>body{font:14px Tahoma;padding:36px;color:#183d32}table{width:100%;border-collapse:collapse;margin:24px 0}td,th{border:1px solid #ddd;padding:10px;text-align:right}.sum{text-align:left;font-weight:bold}</style>
+      <style>body{font:14px "B Royal","B Roya","Vazirmatn","Segoe UI",Tahoma,sans-serif;line-height:1.7;padding:36px;color:#183d32}table{width:100%;border-collapse:collapse;margin:24px 0}td,th{border:1px solid #ddd;padding:10px;text-align:right}</style>
       <h1>${esc(state.company)}</h1><h2>فاکتور ${i.type==="sale"?"فروش":"خرید"} · ${esc(i.number)}</h2>
       <p>تاریخ: ${dateText(i.date)} · طرف حساب: ${esc(person(i.partyId)?.name||"—")}</p>
       <table><thead><tr><th>کالا/خدمت</th><th>تعداد</th><th>واحد</th><th>قیمت</th><th>تخفیف</th><th>جمع</th></tr></thead><tbody>
